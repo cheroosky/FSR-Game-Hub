@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Use this app's Qt plugins, rather than incompatible desktop plugins.
+unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
+app_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+bundled_python="$(cat "$app_dir/.python-path" 2>/dev/null || true)"  # optional, local to this PC
+if [[ -n "${FSR_GAME_HUB_PYTHON:-}" ]]; then
+  python_bin="$FSR_GAME_HUB_PYTHON"
+elif [[ -x "$bundled_python" ]]; then
+  python_bin="$bundled_python"
+else
+  python_bin="python3"
+fi
+if ! "$python_bin" -c 'import PySide6' >/dev/null 2>&1; then
+  message="FSR Game Hub needs Python with PySide6. Set FSR_GAME_HUB_PYTHON to that Python executable."
+  command -v notify-send >/dev/null && notify-send "FSR Game Hub" "$message" || true
+  echo "$message" >&2
+  exit 1
+fi
+exec "$python_bin" "$app_dir/app.py" "$@"
