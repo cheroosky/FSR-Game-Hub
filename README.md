@@ -2,6 +2,12 @@
 
 AMD's Windows app, rebuilt for Linux: the same layout, with your games, one-click presets, tuning, display and recording.
 
+![The game library](screenshots/games.png)
+
+![One game's page](screenshots/game.png)
+
+The games in these pictures are made up.
+
 ## What it does
 
 - **Home**: recently played games, live gauges, recording and display.
