@@ -1,0 +1,31 @@
+#version 450
+// Heavy sums with one right answer. A card that is tuned too far gets some of them wrong.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Data { uint v[]; };
+layout(set = 0, binding = 1) buffer Sum { uint wrong; uint done; } sum;
+layout(push_constant) uniform P { uint count; uint rounds; uint check; uint seed; } p;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    if (p.check != 0u) {        // both halves did the same work, so they must match
+        uint h = p.count / 2u;
+        if (i < h) {
+            atomicAdd(sum.done, 1u);
+            if (v[i] != v[i + h]) atomicAdd(sum.wrong, 1u);
+        }
+        return;
+    }
+    uint k = i % (p.count / 2u);
+    uint a = k * 2654435761u ^ p.seed, b = a ^ 0x9e3779b9u;
+    float f = 1.0 + float(k & 1023u) * 0.001, g = 0.5;
+    vec4 w = vec4(f, g, f + g, f * g);
+    for (uint r = 0u; r < p.rounds; r++) {
+        a = (a ^ (a >> 15)) * 0x2c1b3c6du + b;
+        b = (b ^ (b >> 12)) * 0x297a2d39u + a;
+        w = fract(fma(w.yzwx, vec4(1.0000119, 1.37, 1.91, 0.73), w * vec4(0.61803, 0.71, 0.33, 1.17))) + 0.25;
+        if ((r & 63u) == 0u) a ^= v[(k + r * 977u) % (p.count / 2u)] & 0u;     // keeps the memory busy too
+    }
+    v[i] = a ^ b ^ floatBitsToUint(w.x + w.y) ^ floatBitsToUint(w.z - w.w);
+}

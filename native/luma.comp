@@ -1,0 +1,21 @@
+#version 450
+// Brightness of a frame at half size (first level), or one level half the size of the one before.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D dst;
+layout(push_constant) uniform P { ivec2 size; int first; } p;
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size)))
+        return;
+    vec2 one = 1.0 / vec2(textureSize(src, 0));
+    vec4 c = textureLod(src, (vec2(at) * 2.0 + 1.0) * one, 0.0);
+    // Bright HDR values are squeezed so that they don't outweigh everything else.
+    vec3 rgb = max(c.rgb, 0.0);
+    float y = p.first != 0 ? dot(rgb, vec3(0.299, 0.587, 0.114)) : c.r;
+    if (p.first != 0 && y > 1.0)
+        y = 1.0 + log2(y) * 0.25;
+    imageStore(dst, at, vec4(y));
+}

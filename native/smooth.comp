@@ -1,0 +1,34 @@
+#version 450
+// Replaces a block's motion with the one that agrees best with its neighbours, unless its own fits clearly better.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D motion;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D result;
+layout(push_constant) uniform P { ivec2 blocks; } p;
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.blocks)))
+        return;
+    vec4 near[9];
+    for (int i = 0; i < 9; i++)
+        near[i] = texelFetch(motion, clamp(at + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), p.blocks - 1), 0);
+    vec4 own = near[4], pick = own;
+    float least = 1e9;
+    for (int i = 0; i < 9; i++) {
+        float apart = 0.0;
+        for (int k = 0; k < 9; k++) {
+            // Busy blocks know where they are going; flat ones only guess, so they count for less.
+            float say = (0.05 + min(near[k].w, 0.5)) / (0.02 + near[k].z);
+            apart += min(length(near[i].xy - near[k].xy), 8.0) * say;
+        }
+        if (i == 4)
+            apart *= 0.8;
+        if (apart < least) {
+            least = apart;
+            pick = near[i];
+        }
+    }
+    bool sure = own.w > 0.08 && own.z < 0.012;
+    imageStore(result, at, vec4(sure ? own.xy : pick.xy, own.zw));
+}

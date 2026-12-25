@@ -1,0 +1,19 @@
+#version 450
+// Counts for how many frames each pixel has not changed. Menus, crosshairs and text stay put for long; a wall passing by does not.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D before;
+layout(set = 0, binding = 1) uniform sampler2D after;
+layout(set = 0, binding = 2) uniform sampler2D old;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D count;
+layout(push_constant) uniform P { ivec2 size; int fresh; } p;
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size)))
+        return;
+    vec3 d = abs(texelFetch(before, at, 0).rgb - texelFetch(after, at, 0).rgb);
+    float n = p.fresh != 0 ? 0.0 : texelFetch(old, at, 0).r;
+    bool same = max(d.r, max(d.g, d.b)) <= 0.006;
+    imageStore(count, at, vec4(same ? min(n + 1.0, 60.0) : 0.0));
+}

@@ -1,0 +1,102 @@
+#version 450
+// Motion between two frames, found for the moment halfway between them.
+//
+// For every 8x8 block of the frame that is going to be invented, look for the motion v that makes
+// "before" at (block + v/2) look like "after" at (block - v/2). Searching from the middle means
+// every block of the new frame gets an answer, with no holes to fill afterwards.
+// Runs from the smallest picture to the largest; each step starts from the answers of the last.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D before;
+layout(set = 0, binding = 1) uniform sampler2D after;
+layout(set = 0, binding = 2) uniform sampler2D coarse;      // motion of the level above, in its own pixels
+layout(set = 0, binding = 3) uniform sampler2D last;        // this level's motion one frame earlier
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D motion;     // xy motion, z how badly it fits, w how busy the block is
+layout(push_constant) uniform P { ivec2 blocks; int top; int radius; int history; int finest; } p;
+
+vec2 texel;
+vec2 corner;
+const int TAPS = 16;
+const float REWARD = 0.03;
+
+// Average difference over the block and a rim around it, sampled on a 4x4 grid; each tap averages 2x2 pixels or more.
+// Two empty stretches always agree, so a match on real detail gets a small head start (REWARD).
+float detail;
+float cost(vec2 v)
+{
+    float sum = 0.0, diff = 0.0, low = 9.0, high = -9.0;
+    vec2 h = v * 0.5;
+    for (int i = 0; i < TAPS; i++) {
+        vec2 q = corner + vec2(float(i & 3), float(i >> 2)) * 3.0 - 0.5;
+        float x = textureLod(before, (q + h) * texel, 0.0).r, y = textureLod(after, (q - h) * texel, 0.0).r, d = x - y;
+        low = min(low, min(x, y));
+        high = max(high, max(x, y));
+        sum += abs(d);
+        diff += d;
+    }
+    // Part of a brightness change over the whole block (a flash, a fade) is forgiven.
+    detail = high - low;
+    return (sum - 0.5 * abs(diff)) / float(TAPS);
+}
+
+vec2 best;
+float least;
+
+void attempt(vec2 v, float handicap)
+{
+    float c = cost(v) + handicap;
+    c -= REWARD * min(detail, 0.4);
+    if (c < least) {
+        least = c;
+        best = v;
+    }
+}
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.blocks)))
+        return;
+    texel = 1.0 / vec2(textureSize(before, 0));
+    corner = vec2(at) * 8.0;
+
+    best = vec2(0.0);
+    least = cost(best) - 0.001;
+    least -= REWARD * min(detail, 0.4);     // when in doubt, nothing moved
+    if (p.top == 0) {
+        // The answers around this block one level up. Taking the neighbours' too lets a small object keep its own motion.
+        ivec2 up = at / 2, edge = textureSize(coarse, 0) - 1;
+        ivec2 side = ivec2((at.x & 1) * 2 - 1, (at.y & 1) * 2 - 1);
+        const ivec2 around[6] = ivec2[](ivec2(0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(-1, 0), ivec2(0, -1));
+        for (int i = 0; i < 6; i++)
+            attempt(texelFetch(coarse, clamp(up + around[i] * side, ivec2(0), edge), 0).xy * 2.0, i == 0 ? 0.0 : 0.0008);
+    }
+    if (p.history != 0)
+        attempt(texelFetch(last, at, 0).xy, 0.0008);
+
+    if (p.top != 0) {
+        for (int y = -p.radius; y <= p.radius; y++)
+            for (int x = -p.radius; x <= p.radius; x++)
+                attempt(vec2(x, y), 0.0004 * float(abs(x) + abs(y)));
+    } else {
+        for (int turn = 0; turn < p.radius; turn++) {
+            vec2 centre = best;
+            for (int i = 0; i < 9; i++)
+                if (i != 4)
+                    attempt(centre + vec2(i % 3 - 1, i / 3 - 1), 0.0002);
+            if (centre == best)
+                break;
+        }
+    }
+    // Finer than a pixel: halves, then quarters.
+    if (p.finest != 0) {
+        for (float s = 0.5; s > 0.2; s *= 0.5) {
+            vec2 centre = best;
+            attempt(centre + vec2(s, 0.0), 0.0);
+            attempt(centre - vec2(s, 0.0), 0.0);
+            attempt(centre + vec2(0.0, s), 0.0);
+            attempt(centre - vec2(0.0, s), 0.0);
+        }
+    }
+    float c = cost(best);
+    imageStore(motion, at, vec4(best, c, detail));
+}

@@ -1,0 +1,19 @@
+#version 450
+// Counts blocks that no motion could explain. If most can't be, the scene has changed. Also adds up how far blocks moved.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D motion;
+layout(set = 0, binding = 1) buffer Cut { uint changed; uint total; uint moved; } cut;
+layout(push_constant) uniform P { ivec2 blocks; } p;
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.blocks)))
+        return;
+    atomicAdd(cut.total, 1u);
+    vec4 m = texelFetch(motion, at, 0);
+    if (m.z > 0.07)
+        atomicAdd(cut.changed, 1u);
+    else
+        atomicAdd(cut.moved, uint(min(length(m.xy), 200.0) * 32.0));
+}

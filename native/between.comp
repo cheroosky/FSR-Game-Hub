@@ -1,0 +1,121 @@
+#version 450
+// Draws the frame halfway between two frames.
+//
+// mode 0: the plain way, the block's motion blended between neighbours and the two frames averaged.
+// mode 1: every pixel tries the motions found around it and keeps the one where both frames agree. Where none agrees,
+//         something is hidden in one of the frames, and the frame that can see it is used alone.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D before;
+layout(set = 0, binding = 1) uniform sampler2D after;
+layout(set = 0, binding = 2) uniform sampler2D motion;
+layout(set = 0, binding = 3) uniform sampler2D still;
+layout(set = 0, binding = 4) uniform sampler2D lumaBefore;
+layout(set = 0, binding = 5) uniform sampler2D lumaAfter;
+layout(set = 0, binding = 6) writeonly uniform image2D result;
+layout(set = 0, binding = 7) buffer readonly Cut { uint changed; uint total; uint moved; } cut;
+layout(push_constant) uniform P { ivec2 size; int mode; } p;
+
+vec2 texel, here;
+
+float light(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// How well both frames agree along v, over a small cross around the pixel. Two empty stretches of sky always agree, which
+// says little, so a match on real detail wins over a match on nothing.
+float detail;
+float fit(vec2 v)
+{
+    vec2 a = (here + v * 0.5) * texel, b = (here - v * 0.5) * texel;
+    float sum = 0.0;
+    vec3 low = vec3(9.0), high = vec3(-9.0);
+    const vec2 cross_[5] = vec2[](vec2(0.0), vec2(1.7, 0.6), vec2(-1.7, -0.6), vec2(-0.6, 1.7), vec2(0.6, -1.7));
+    for (int i = 0; i < 5; i++) {
+        vec3 x = textureLod(before, a + cross_[i] * texel, 0.0).rgb, y = textureLod(after, b + cross_[i] * texel, 0.0).rgb;
+        vec3 d = abs(x - y);
+        low = min(low, min(x, y));
+        high = max(high, max(x, y));
+        sum += (d.r + d.g + d.b) * (i == 0 ? 2.0 : 1.0);
+    }
+    vec3 r = high - low;
+    detail = r.r + r.g + r.b;
+    return sum / 18.0;
+}
+
+vec3 sharp(sampler2D s, vec2 at)        // Catmull-Rom: keeps detail that plain filtering blurs
+{
+    vec2 c = floor(at - 0.5) + 0.5, f = at - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    vec2 t0 = (c - 1.0) * texel, t3 = (c + 2.0) * texel, t12 = (c + w2 / w12) * texel;
+    vec4 sum = vec4(textureLod(s, vec2(t12.x, t0.y), 0.0).rgb, 1.0) * w12.x * w0.y;
+    sum += vec4(textureLod(s, vec2(t0.x, t12.y), 0.0).rgb, 1.0) * w0.x * w12.y;
+    vec3 middle = textureLod(s, t12, 0.0).rgb;
+    sum += vec4(middle, 1.0) * w12.x * w12.y;
+    sum += vec4(textureLod(s, vec2(t3.x, t12.y), 0.0).rgb, 1.0) * w3.x * w12.y;
+    sum += vec4(textureLod(s, vec2(t12.x, t3.y), 0.0).rgb, 1.0) * w12.x * w3.y;
+    return max(sum.rgb / sum.a, 0.0);
+}
+
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size)))
+        return;
+    texel = 1.0 / vec2(p.size);
+    here = vec2(at) + 0.5;
+    vec4 now = texelFetch(after, at, 0);
+    if (cut.changed * 2u > cut.total) {         // a new scene: nothing in between makes sense
+        imageStore(result, at, now);
+        return;
+    }
+    ivec2 edge = textureSize(motion, 0) - 1;
+    // Motion is in half-size pixels, one value per 8x8 of those: 16 real pixels.
+    vec2 g = here / 16.0 - 0.5;
+    ivec2 g0 = ivec2(floor(g));
+    vec2 f = g - vec2(g0);
+    vec4 m[4];
+    for (int i = 0; i < 4; i++)
+        m[i] = texelFetch(motion, clamp(g0 + ivec2(i & 1, i >> 1), ivec2(0), edge), 0);
+    vec2 mixed = mix(mix(m[0].xy, m[1].xy, f.x), mix(m[2].xy, m[3].xy, f.x), f.y) * 2.0;
+
+    if (p.mode == 0) {
+        vec3 a = textureLod(before, (here + mixed * 0.5) * texel, 0.0).rgb, b = textureLod(after, (here - mixed * 0.5) * texel, 0.0).rgb;
+        imageStore(result, at, vec4(0.5 * (a + b), 1.0));
+        return;
+    }
+
+    vec2 v = mixed;
+    float least = fit(mixed);
+    // On-screen text and menus: unchanged for a while, although following the picture around them does not work here.
+    float quiet = texelFetch(still, at, 0).r;
+    if (quiet >= 1.0 && (dot(mixed, mixed) < 0.02 || (quiet >= 4.0 && least > 0.012))) {
+        imageStore(result, at, now);
+        return;
+    }
+    if (least > 0.006) {
+        float gain = least - 0.02 * min(detail, 0.3);
+        for (int i = 0; i < 8; i++) {
+            vec2 t;
+            if (i < 4)
+                t = m[i].xy * 2.0;
+            else {
+                ivec2 o = i == 4 ? ivec2(-2, 0) : i == 5 ? ivec2(2, 0) : i == 6 ? ivec2(0, -2) : ivec2(0, 2);
+                t = texelFetch(motion, clamp(ivec2(here / 16.0) + o, ivec2(0), edge), 0).xy * 2.0;
+            }
+            float c = fit(t), score = c - 0.02 * min(detail, 0.3) + (i < 4 ? 0.0015 : 0.004);
+            if (score < gain) { gain = score; least = c; v = t; }
+        }
+    }
+    vec3 a = sharp(before, here + v * 0.5), b = sharp(after, here - v * 0.5);
+    vec3 col = 0.5 * (a + b);
+    float bad = smoothstep(0.03, 0.10, least / (0.35 + 0.65 * min(light(col), 1.0) + 0.05));
+    if (bad > 0.0) {
+        // Hidden in one frame. Follow each side's content onward: what belongs to the background keeps the motion of the
+        // blocks it comes from, so the frame whose spot moves the same way as v is the one that really shows it.
+        vec2 inBefore = textureLod(motion, (here + v * 0.5) / (16.0 * vec2(edge + 1)), 0.0).xy * 2.0;
+        vec2 inAfter = textureLod(motion, (here - v * 0.5) / (16.0 * vec2(edge + 1)), 0.0).xy * 2.0;
+        float eb = length(inBefore - v), ea = length(inAfter - v);
+        float w = clamp(0.5 + (ea - eb) / (2.0 * (ea + eb + 1.0)), 0.0, 1.0);
+        col = mix(col, mix(b, a, w), bad);
+    }
+    imageStore(result, at, vec4(col, 1.0));
+}
