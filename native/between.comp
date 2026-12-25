@@ -2,8 +2,7 @@
 // Draws the frame halfway between two frames.
 //
 // mode 0: the plain way, the block's motion blended between neighbours and the two frames averaged.
-// mode 1: every pixel tries the motions found around it and keeps the one where both frames agree. Where none agrees,
-//         something is hidden in one of the frames, and the frame that can see it is used alone.
+// mode 1: every pixel tries the motions found around it, prefers those where both frames agree on real detail, and blends the best.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D before;
 layout(set = 0, binding = 1) uniform sampler2D after;
@@ -16,8 +15,6 @@ layout(set = 0, binding = 7) buffer readonly Cut { uint changed; uint total; uin
 layout(push_constant) uniform P { ivec2 size; int mode; } p;
 
 vec2 texel, here;
-
-float light(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
 // How well both frames agree along v, over a small cross around the pixel. Two empty stretches of sky always agree, which
 // says little, so a match on real detail wins over a match on nothing.
@@ -105,17 +102,22 @@ void main()
             if (score < gain) { gain = score; least = c; v = t; }
         }
     }
-    vec3 a = sharp(before, here + v * 0.5), b = sharp(after, here - v * 0.5);
+    // Near the edges of blocks and of things that move, the blocks around each make their own guess. The better one fits here,
+    // the more it counts.
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    if (least > 0.006) {
+        float all = 0.0;
+        for (int i = 0; i < 5; i++) {
+            vec2 t = i < 4 ? m[i].xy * 2.0 : v;
+            float near = i < 4 ? ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y) : 0.5;
+            float c = fit(t) - 0.02 * min(detail, 0.3), w = near * exp(-max(c - least + 0.006, 0.0) / 0.04);
+            a += w * sharp(before, here + t * 0.5);
+            b += w * sharp(after, here - t * 0.5);
+            all += w;
+        }
+        a /= all, b /= all;
+    } else
+        a = sharp(before, here + v * 0.5), b = sharp(after, here - v * 0.5);
     vec3 col = 0.5 * (a + b);
-    float bad = smoothstep(0.03, 0.10, least / (0.35 + 0.65 * min(light(col), 1.0) + 0.05));
-    if (bad > 0.0) {
-        // Hidden in one frame. Follow each side's content onward: what belongs to the background keeps the motion of the
-        // blocks it comes from, so the frame whose spot moves the same way as v is the one that really shows it.
-        vec2 inBefore = textureLod(motion, (here + v * 0.5) / (16.0 * vec2(edge + 1)), 0.0).xy * 2.0;
-        vec2 inAfter = textureLod(motion, (here - v * 0.5) / (16.0 * vec2(edge + 1)), 0.0).xy * 2.0;
-        float eb = length(inBefore - v), ea = length(inAfter - v);
-        float w = clamp(0.5 + (ea - eb) / (2.0 * (ea + eb + 1.0)), 0.0, 1.0);
-        col = mix(col, mix(b, a, w), bad);
-    }
     imageStore(result, at, vec4(col, 1.0));
 }

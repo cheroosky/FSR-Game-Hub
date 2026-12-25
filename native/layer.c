@@ -7,7 +7,8 @@
  *   FGH_LOG=1         say on stderr what happens
  *
  * With frame generation the game draws into pictures of ours, and a thread of ours owns the real ones. Everything of ours runs
- * on a compute queue of its own, so the game's queues are never touched and need no locks. */
+ * on two compute queues of its own, so the game's queues are never touched and need no locks: one takes the game's frames and
+ * waits for them to be drawn, the other shows finished pictures and must never get stuck behind the first. */
 #include "fg.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -27,6 +28,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;     /* guards the lists
 
 typedef struct instance {
     VkInstance h;
+    bool modern;                            /* the game speaks Vulkan 1.3, as everything from Proton does */
     PFN_vkGetInstanceProcAddr get;
     PFN_vkDestroyInstance DestroyInstance;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
@@ -64,8 +66,8 @@ typedef struct device {
     VkPhysicalDeviceMemoryProperties mem;
     uint32_t families[8], family_count;     /* every queue family the game asked for, and ours */
     int family;                             /* ours; -1 = none, so no frame generation */
-    uint32_t queue_index;
-    VkQueue queue;
+    uint32_t queue_index, queue_count;
+    VkQueue queue, show_queue;              /* the same one if the card has only one to spare */
     pthread_mutex_t queue_lock;
     struct swapchain *chains;
     struct device *next;
@@ -87,6 +89,8 @@ typedef struct swapchain {
     VkDeviceMemory memory[MAX_IMAGES];
     bool taken[MAX_IMAGES];
     uint64_t freed[MAX_IMAGES], clock;
+    VkFence copied[MAX_IMAGES];             /* done when we have what we need from this picture */
+    uint32_t copied_in[MAX_IMAGES];
     VkCommandPool pool, worker_pool;
     slot shows[RING];
     uint32_t show;
@@ -96,8 +100,8 @@ typedef struct swapchain {
     pthread_mutex_t m;
     pthread_cond_t changed;
     bool pending, stop, started;
-    struct { int now; bool invented; double at, interval; } job;
-    double last, interval;
+    struct { int now; bool invented; VkFence done; } job;
+    double last, interval;                  /* when the card finished the last frame, and how far apart they come */
     double told;
     uint32_t told_shown, told_seen, shown;
     double gap_sum, gap_square, shown_at;
@@ -171,6 +175,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo 
     if (!i)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     i->h = *out, i->get = get;
+    i->modern = ci->pApplicationInfo && ci->pApplicationInfo->apiVersion >= VK_API_VERSION_1_3;
     i->DestroyInstance = (PFN_vkDestroyInstance)get(*out, "vkDestroyInstance");
     i->EnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)get(*out, "vkEnumeratePhysicalDevices");
     i->GetQueues = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)get(*out, "vkGetPhysicalDeviceQueueFamilyProperties");
@@ -303,13 +308,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const V
             uint32_t k = 0;
             while (k < ci->queueCreateInfoCount && q[k].queueFamilyIndex != i) k++;
             if (k == ci->queueCreateInfoCount) {
-                q[k] = (VkDeviceQueueCreateInfo){ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = i, .queueCount = 1, .pQueuePriorities = ones };
+                q[k] = (VkDeviceQueueCreateInfo){ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = i, .queueCount = f[i].queueCount > 1 ? 2 : 1, .pQueuePriorities = ones };
                 mine.queueCreateInfoCount++;
-                d->family = (int)i, d->queue_index = 0;
-            } else if (q[k].queueCount < f[i].queueCount && q[k].queueCount < 15 && !q[k].flags) {
+                d->family = (int)i, d->queue_index = 0, d->queue_count = q[k].queueCount;
+            } else if (q[k].queueCount < f[i].queueCount && q[k].queueCount < 14 && !q[k].flags) {
                 memcpy(priorities, q[k].pQueuePriorities, q[k].queueCount * sizeof(float));
-                priorities[q[k].queueCount] = 1;
-                d->family = (int)i, d->queue_index = q[k].queueCount++;
+                priorities[q[k].queueCount] = priorities[q[k].queueCount + 1] = 1;
+                d->family = (int)i, d->queue_index = q[k].queueCount;
+                d->queue_count = f[i].queueCount - q[k].queueCount > 1 ? 2 : 1;
+                q[k].queueCount += d->queue_count;
                 q[k].pQueuePriorities = priorities;
             }
         }
@@ -333,7 +340,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const V
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR }, *theirs = NULL;
     VkBool32 rate_before = VK_FALSE;
     const char **names = NULL;
-    if (conf.boost && in->Features2) {
+    if (conf.boost && in->Features2 && in->modern) {
         VkPhysicalDeviceFeatures2 ask = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rate, { 0 } };
         in->Features2(gpu, &ask);
         bool has = false;
@@ -388,6 +395,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const V
         in->GetMemory(gpu, &d->mem);
         d->GetDeviceQueue(*out, (uint32_t)d->family, d->queue_index, &d->queue);
         d->set_loader_data(*out, d->queue);
+        d->show_queue = d->queue;
+        if (d->queue_count > 1) {
+            d->GetDeviceQueue(*out, (uint32_t)d->family, d->queue_index + 1, &d->show_queue);
+            d->set_loader_data(*out, d->show_queue);
+        }
         for (uint32_t i = 0; i < mine.queueCreateInfoCount; i++) {
             uint32_t k = 0;
             while (k < d->family_count && d->families[k] != q[i].queueFamilyIndex) k++;
@@ -457,13 +469,13 @@ static void copy(swapchain *s, VkCommandBuffer cmd, VkImage from, VkImageLayout 
     s->d->CmdCopyImage(cmd, from, fl, to, tl, 1, &r);
 }
 
-static VkResult submit(device *d, slot *s, uint32_t waits, const VkSemaphore *wait, VkSemaphore signal)
+static VkResult submit(device *d, VkQueue queue, slot *s, uint32_t waits, const VkSemaphore *wait, VkSemaphore signal)
 {
     VkPipelineStageFlags at[8];
     for (uint32_t i = 0; i < waits && i < 8; i++) at[i] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, waits, wait, at, 1, &s->cmd, signal ? 1 : 0, &signal };
     pthread_mutex_lock(&d->queue_lock);
-    VkResult r = d->QueueSubmit(d->queue, 1, &si, s->fence);
+    VkResult r = d->QueueSubmit(queue, 1, &si, s->fence);
     pthread_mutex_unlock(&d->queue_lock);
     s->busy = !r;
     return r;
@@ -492,13 +504,14 @@ static VkResult put(swapchain *s, VkImage from)
     barrier(d, k->cmd, s->real[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
     copy(s, k->cmd, from, VK_IMAGE_LAYOUT_GENERAL, s->real[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     barrier(d, k->cmd, s->real[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-    if ((r = d->EndCommandBuffer(k->cmd)) || (r = submit(d, k, 1, &k->got, s->done[i])))
+    if ((r = d->EndCommandBuffer(k->cmd)) || (r = submit(d, d->show_queue, k, 1, &k->got, s->done[i])))
         return r;
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &s->done[i], 1, &s->h, &i, NULL };
     pthread_mutex_lock(&d->queue_lock);
-    r = d->QueuePresentKHR(d->queue, &pi);
+    r = d->QueuePresentKHR(d->show_queue, &pi);
     pthread_mutex_unlock(&d->queue_lock);
     if (conf.log) {
+        d->WaitForFences(d->h, 1, &k->fence, VK_TRUE, 100000000);       /* measure when it is ready, not when it was asked for */
         double t = seconds(), gap = t - s->shown_at;
         s->shown_at = t;
         s->shown++;
@@ -528,6 +541,14 @@ static void *work(void *arg)
         }
         __typeof__(s->job) j = s->job;
         pthread_mutex_unlock(&s->m);
+        /* Games hand frames over long before the card has drawn them. Time things by when they are really done. */
+        s->d->WaitForFences(s->d->h, 1, &j.done, VK_TRUE, 1000000000);
+        double at = seconds(), step = at - s->last;
+        s->last = at;
+        /* follow the game's pace, but not a single hiccup */
+        double pace = s->interval <= 0 || step > 0.25 ? (step < 0.25 ? step : 0) : s->interval + (step - s->interval) * 0.15;
+        __atomic_store(&s->interval, &pace, __ATOMIC_RELAXED);
+        j.invented = j.invented && pace > 0 && pace < 0.08;
         VkResult r = j.invented ? put(s, s->g.result.image) : VK_SUCCESS;
         /* the invented picture is on its way, so the next one may be started */
         pthread_mutex_lock(&s->m);
@@ -536,7 +557,7 @@ static void *work(void *arg)
         pthread_mutex_unlock(&s->m);
         if (r >= 0) {
             if (j.invented)
-                sleep_until(j.at + j.interval * 0.5);
+                sleep_until(at + pace * 0.5);
             r = put(s, s->g.color[j.now].image);
         }
         if (r) {
@@ -559,6 +580,7 @@ static void stop_worker(swapchain *s)
     s->started = false;
     pthread_mutex_lock(&s->d->queue_lock);
     s->d->QueueWaitIdle(s->d->queue);
+    s->d->QueueWaitIdle(s->d->show_queue);
     pthread_mutex_unlock(&s->d->queue_lock);
 }
 
@@ -759,12 +781,15 @@ static VkResult acquire(swapchain *s, uint64_t timeout, VkSemaphore sem, VkFence
         }
     }
     s->taken[pick] = true;
+    VkFence copied = s->frame - s->copied_in[pick] < RING ? s->copied[pick] : VK_NULL_HANDLE;
     pthread_mutex_unlock(&s->m);
     *index = (uint32_t)pick;
-    /* Signalled after everything already on our queue, which includes the copy out of this picture. */
+    /* If our copy out of this picture is done, the game can have it at once. Otherwise tell it after everything already on our
+     * first queue, which includes that copy. */
+    VkQueue queue = !copied || d->WaitForFences(d->h, 1, &copied, VK_TRUE, 0) == VK_SUCCESS ? d->show_queue : d->queue;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = sem ? 1 : 0, .pSignalSemaphores = &sem };
     pthread_mutex_lock(&d->queue_lock);
-    VkResult r = d->QueueSubmit(d->queue, 1, &si, fence);
+    VkResult r = d->QueueSubmit(queue, 1, &si, fence);
     pthread_mutex_unlock(&d->queue_lock);
     return r;
 }
@@ -815,15 +840,13 @@ static VkResult hand_over(swapchain *s, uint32_t index, uint32_t waits, const Vk
     copy(s, k->cmd, s->mine[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->g.color[now].image, VK_IMAGE_LAYOUT_GENERAL);
     barrier(d, k->cmd, s->mine[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0);
     fg_record(&s->g, k->cmd, now, s->seen, conf.frame_gen ? 1 : 2);
-    if ((r = d->EndCommandBuffer(k->cmd)) || (r = submit(d, k, waits, wait, VK_NULL_HANDLE)))
+    if ((r = d->EndCommandBuffer(k->cmd)) || (r = submit(d, d->queue, k, waits, wait, VK_NULL_HANDLE)))
         return r;
-    double t = seconds(), step = t - s->last;
-    s->last = t;
-    /* follow the game's pace, but not a single hiccup */
-    s->interval = s->interval <= 0 || step > 0.25 ? (step < 0.25 ? step : 0) : s->interval + (step - s->interval) * 0.15;
-    if (conf.boost == 1 && s->interval > 0) {
+    double pace;
+    __atomic_load(&s->interval, &pace, __ATOMIC_RELAXED);
+    if (conf.boost == 1 && d->can_boost && pace > 0) {
         /* Screen heights per second. Above a third the eye can't follow detail; two limits, so that it doesn't flicker. */
-        double speed = fg_motion(&s->g) / s->height / s->interval;
+        double moved = fg_motion(&s->g) - 0.5, speed = moved > 0 ? moved / s->height / pace : 0;
         int coarse = speed > (d->coarse ? 0.2 : 0.35);
         if (coarse != d->coarse) {
             __atomic_store_n(&d->coarse, coarse, __ATOMIC_RELAXED);
@@ -833,8 +856,9 @@ static VkResult hand_over(swapchain *s, uint32_t index, uint32_t waits, const Vk
     pthread_mutex_lock(&s->m);
     s->taken[index] = false;
     s->freed[index] = ++s->clock;
-    s->job.now = now, s->job.at = t, s->job.interval = s->interval;
-    s->job.invented = conf.frame_gen && s->seen > 0 && s->interval > 0 && s->interval < 0.08;
+    s->copied[index] = k->fence, s->copied_in[index] = s->frame - 1;
+    s->job.now = now, s->job.done = k->fence;
+    s->job.invented = conf.frame_gen && s->seen > 0;
     s->pending = true;
     pthread_cond_broadcast(&s->changed);
     pthread_mutex_unlock(&s->m);
