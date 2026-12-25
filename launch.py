@@ -10,7 +10,7 @@ from profiles import Profile, Store, anti_cheat, app_id_from, launch_plan
 
 def main(argv: list[str]) -> int:
     app_id = app_id_from(argv, dict(os.environ))
-    entry = Store().read().get(app_id)
+    entry = Store().entry(app_id)
     if not entry:
         return 0
     game_dir = Path(entry["dir"])

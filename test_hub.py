@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import gpu
 import library
 import steam_config as sc
+import system
 from profiles import PRESETS, Profile, Store, anti_cheat, app_id_from, describe, launch_plan
 
 HERE = Path(__file__).resolve().parent
@@ -74,6 +75,15 @@ class Launching(Temp):
         self.assertEqual(env["PROTON_USE_OPTISCALER"], "1")
         self.assertIn("FrameGen.FGOutput=fsrfg", env["PROTON_OPTISCALER_CONFIG"])
         self.assertEqual(self.plan("", fsr4=True)[0], {})
+
+    def test_optiscaler_for_games_with_fsr(self):
+        env, _ = self.plan(optiscaler=True)
+        self.assertEqual(env, {"PROTON_USE_OPTISCALER": "1"})
+        self.assertNotIn("PROTON_USE_OPTISCALER", self.plan(optiscaler=True, frame_gen=True, fsr4=True, cheat="BattlEye")[0])
+
+    def test_vsync_and_filtering(self):
+        env, _ = self.plan(argv=["./game"], vsync="Enhanced", anisotropic=16)
+        self.assertEqual(env, {"MESA_VK_WSI_PRESENT_MODE": "mailbox", "vblank_mode": "3", "RADV_TEX_ANISO": "16"})
 
     def test_anti_cheat_games_never_get_injected_code(self):
         env, _ = self.plan("optiscaler", cheat="BattlEye", fsr4=True, frame_gen=True, sharpen=60)
@@ -223,39 +233,125 @@ class Library(Temp):
         self.assertIn("directly on Linux", library.locked(self.look())["fsr4"])
 
 
-class PowerLimit(Temp):
-    def test_it_is_tried_then_kept(self):
-        path, seen = self.dir / "s", []
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(str(path)), server.listen()
-        self.addCleanup(server.close)
-        power = {"cap_current": 304.0, "cap_min": 212.0, "cap_max": 374.0, "cap_default": 304.0}
+class FakeLact:
+    """Answers like LACT 0.10 and remembers what it was told."""
 
-        def serve():
-            while True:
+    def __init__(self, path, config=None):
+        self.config = config or {"fan_control_enabled": False, "power_cap": 304.0, "voltage_offset": -40}
+        self.pending, self.seen = None, []
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(path)), self.server.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def answer(self, command, args):
+        if command == "list_devices":
+            return [{"id": "a", "name": "Radeon", "device_type": "Dedicated"}, {"id": "b", "name": "i", "device_type": "Integrated"}]
+        if command == "get_gpu_config":
+            return self.config
+        if command == "device_stats":
+            f = self.config.get("pmfw_options", {})
+            return {"power": {"cap_current": self.config.get("power_cap", 304.0), "cap_min": 212.0, "cap_max": 374.0, "cap_default": 304.0},
+                    "fan": {"control_enabled": False, "pmfw_info": {"target_temp": {"current": f.get("target_temperature", 70), "allowed_range": [25, 105]},
+                            "acoustic_target": {"current": 1000, "allowed_range": [500, 3200]}, "zero_rpm_enable": f.get("zero_rpm", True)}}}
+        if command == "device_clocks_info":
+            return {"table": {"type": "amd", "value": {"kind": "rdna", "data": {
+                "sclk_offset": self.config.get("gpu_clock_offsets", {}).get("0", 0), "voltage_offset": self.config.get("voltage_offset", 0),
+                "current_mclk_range": {"min": 97, "max": self.config.get("max_memory_clock", 1259)},
+                "od_range": {"sclk_offset": {"min": -500, "max": 1000}, "voltage_offset": {"min": -200, "max": 0}, "mclk": {"min": 97, "max": 1500}}}}}}
+        if command in ("set_gpu_config", "reset_pmfw"):
+            assert self.pending is None, "There is an unconfirmed configuration change pending"
+            self.pending = self.config
+            self.config = args["config"] if command == "set_gpu_config" else {k: v for k, v in self.config.items() if k != "pmfw_options"}
+            return 5
+        if command == "confirm_pending_config":
+            if args["command"] == "revert":
+                self.config = self.pending
+            self.pending = None
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.server.accept()
+            except OSError:
+                return
+            with c, c.makefile("rw") as f:
+                m = json.loads(f.readline())
+                self.seen.append(m["command"])
                 try:
-                    c, _ = server.accept()
-                except OSError:
-                    return
-                with c, c.makefile("rw") as f:
-                    m = json.loads(f.readline())
-                    seen.append(m)
-                    data = {"list_devices": [{"id": "a", "name": "R", "device_type": "Dedicated"}, {"id": "b", "name": "i", "device_type": "Integrated"}],
-                            "device_stats": {"power": power}, "set_power_cap": 5}.get(m["command"])
-                    f.write(json.dumps({"status": "ok", "data": data}) + "\n")
-        threading.Thread(target=serve, daemon=True).start()
-        p = gpu.Power(path)
-        self.assertEqual(p.set(250), 5)
-        p.keep()
-        self.assertEqual(seen[-2:], [{"command": "set_power_cap", "args": {"id": "a", "cap": 250.0}},
-                                     {"command": "confirm_pending_config", "args": {"command": "confirm"}}])
-        with self.assertRaises(gpu.LactError):
-            p.set(900)
-        self.assertEqual(sum(m["command"] == "set_power_cap" for m in seen), 1)
+                    reply = {"status": "ok", "data": self.answer(m["command"], m.get("args", {}))}
+                except AssertionError as e:
+                    reply = {"status": "error", "data": {"description": str(e)}}
+                f.write(json.dumps(reply) + "\n")
+
+
+class Tuning(Temp):
+    def setUp(self):
+        super().setUp()
+        self.lact = FakeLact(self.dir / "s")
+        self.addCleanup(self.lact.server.close)
+        self.t = gpu.Tuning(self.dir / "s")
+
+    def test_changes_keep_everything_else(self):
+        self.lact.config["max_core_clock"] = 3000
+        self.assertEqual(self.t.apply({"power": 260, "clock": 50, "zero_rpm": False, "fan_temp": 65}), 5)
+        self.t.keep()
+        self.assertEqual(self.lact.config, {"fan_control_enabled": False, "power_cap": 260.0, "voltage_offset": -40, "max_core_clock": 3000,
+                                            "gpu_clock_offsets": {"0": 50}, "pmfw_options": {"zero_rpm": False, "target_temperature": 65}})
+
+    def test_undo(self):
+        before = dict(self.lact.config)
+        self.t.apply({"voltage": -100})
+        self.t.undo()
+        self.assertEqual(self.lact.config, before)
+
+    def test_limits(self):
+        for bad in ({"power": 900}, {"voltage": 10}, {"memory": 9000}, {"magic": 1}):
+            with self.assertRaises(gpu.LactError):
+                self.t.apply(bad)
+        self.assertNotIn("set_gpu_config", self.lact.seen)
+
+    def test_raised_memory_can_be_lowered_again(self):
+        self.t.apply({"memory": 1400}), self.t.keep()
+        self.t.apply({"memory": 1259}), self.t.keep()
+        self.assertEqual(self.lact.config["max_memory_clock"], 1259)
+
+    def test_factory(self):
+        self.t.apply({"fan_temp": 60, "clock": 100, "memory": 1300}), self.t.keep()
+        self.t.factory(), self.t.keep()
+        self.assertEqual(self.lact.config, {"fan_control_enabled": False})
 
     def test_no_lact(self):
         with self.assertRaises(gpu.LactError):
-            gpu.Power(self.dir / "none")
+            gpu.Tuning(self.dir / "none")
+
+    def test_aod(self):
+        self.assertFalse(gpu.aod_driver(self.dir))
+        self.file("bus/wmi/drivers/amd-aod/x")
+        self.assertTrue(gpu.aod_driver(self.dir))
+
+
+class Pc(Temp):
+    def test_screen(self):
+        def mode(i, w, h, r):
+            return {"id": i, "refreshRate": r, "size": {"width": w, "height": h}}
+        info = {"outputs": [{"name": "HDMI-1", "enabled": False}, {"name": "DP-1", "enabled": True, "connected": True, "priority": 1, "currentModeId": "2",
+                             "modes": [mode("1", 2560, 1440, 59.95), mode("2", 2560, 1440, 180.0), mode("3", 1920, 1080, 60.0), mode("4", 1920, 1080, 59.94)]}]}
+        with mock.patch.object(system, "run", return_value=json.dumps(info)) as run:
+            s = system.Screen()
+            self.assertEqual((s.now, s.sizes(), s.rates((1920, 1080))), ((2560, 1440, 180.0), [(2560, 1440), (1920, 1080)], [60.0]))
+            s.set("mode", s.mode_id((1920, 1080), 60.0))
+        run.assert_called_with("kscreen-doctor", "output.DP-1.mode.3")
+
+    def test_recorder_keeps_other_settings(self):
+        f = self.file("config.json", b'{"fps": 60, "wake_source": "mic"}')
+        r = system.Recorder(f)
+        with mock.patch.object(r, "running", return_value=False):
+            r.save({"fps": 120})
+        self.assertEqual(json.loads(f.read_text()), {"fps": 120, "wake_source": "mic"})
+        f.write_text("{broken")
+        with self.assertRaises(ValueError):
+            r.save({"fps": 30})
+        self.assertEqual(f.read_text(), "{broken")
 
 
 try:
@@ -271,50 +367,100 @@ class WindowTest(Temp):
     def setUp(self):
         super().setUp()
         self.qt = hub.QApplication.instance() or hub.QApplication([])
+        self.qt.setStyleSheet(hub.style(10))
         self.steam = mock.Mock(root=self.dir, spec=sc.Steam)
         self.steam.ge_proton.return_value = "GE-Proton11-17"
         self.steam.options.return_value = {"1": "", "2": ""}
         self.steam.tools.return_value = {}
-        with mock.patch.object(hub.gpu, "Power", side_effect=gpu.LactError("no")):
-            self.w = hub.Window(Store(self.dir / "g.json"), self.steam, scan=False)
-        self.addCleanup(self.w.close)
+        self.steam.played.return_value = {"1": (0, 600), "2": (5, 0)}
         self.addCleanup(mock.patch.stopall)
+        self.lact = FakeLact(self.dir / "s")
+        self.addCleanup(self.lact.server.close)
+        real = gpu.Tuning
+        mock.patch.object(hub.gpu, "Tuning", lambda: real(self.dir / "s")).start()
+        mock.patch.object(system.Screen, "read", side_effect=RuntimeError).start()
+        mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.dir)}).start()
         mock.patch.object(hub, "find_tool", return_value="/bin/x").start()
+        self.start = mock.patch.object(hub, "start").start()
+        self.cpu = mock.patch.object(hub.CpuMode, "get", return_value="Balanced").start()
+        self.w = hub.Window(Store(self.dir / "g.json"), self.steam, scan=False)
+        self.addCleanup(lambda: (self.w.close(), self.w.deleteLater(), self.qt.sendPostedEvents(None, 52)))
         self.a = library.Game("1", "Alpha", self.dir, True, ["DLSS"])
         self.b = library.Game("2", "Beta", self.dir, False)
         self.w.show_games([self.a, self.b])
 
     def test_one_click_saves_a_preset(self):
         self.w.open_game(self.a)
-        self.w.rows["overlay"].control.setCurrentText("Full")
-        self.w.preset_buttons["Boost"].click()
+        self.w.mine.rows["overlay"].control.setCurrentText("Full")
+        self.w.mine.tiles["Boost"].click()
         saved = self.w.store.get("1")
         self.assertTrue(saved.fsr4 and saved.frame_gen and saved.overlay == "Full")
-        self.assertTrue(self.w.preset_buttons["Boost"].isChecked())
-        self.w.rows["fps_limit"].control.setCurrentIndex(2)
-        self.assertIn("own mix", self.w.state.text())
+        self.assertTrue(self.w.mine.tiles["Boost"].isChecked())
+        self.w.mine.rows["fps_limit"].control.setCurrentIndex(2)
+        self.assertTrue(self.w.mine.tiles["Custom"].isChecked())
         self.assertEqual(self.w.waiting()[1], {"1": "GE-Proton11-17"})
 
-    def test_looking_at_a_game_changes_nothing(self):
-        self.w.open_game(self.a), self.w.go(0), self.w.open_game(self.b)
+    def test_looking_around_changes_nothing(self):
+        self.w.open_game(self.a), self.w.open_game(self.b)
+        for name in self.w.pages:
+            self.w.go(name)
         self.assertFalse(self.w.store.path.exists())
+        self.assertNotIn("set_gpu_config", self.lact.seen)
+
+    def test_settings_for_all_games(self):
+        self.w.go("Graphics")
+        self.w.every.tiles["Eco"].click()
+        self.assertEqual(self.w.store.entry("1")["profile"]["fps_limit"], 60)
+        self.assertEqual(self.w.store.entry("1")["method"], "optiscaler")
+        self.assertEqual(self.w.store.entry("9"), {})
+        self.w.open_game(self.a)
+        self.assertTrue(self.w.mine.tiles["Eco"].isChecked())
+        self.w.mine.tiles["Default"].click()
+        self.assertEqual(self.w.store.entry("1")["profile"]["fps_limit"], 0)
+        self.w.forget_game()
+        self.assertTrue(self.w.mine.tiles["Eco"].isChecked())
 
     def test_presets_that_do_the_same_are_not_repeated(self):
         self.w.open_game(self.b)
-        self.assertEqual([n for n, b in self.w.preset_buttons.items() if not b.isHidden()], ["Standard", "Boost", "Quiet"])
-        self.assertFalse(self.w.rows["fsr4"].control.isEnabled())
+        self.assertEqual([n for n, t in self.w.mine.tiles.items() if t.isHidden()], ["Quality"])
+        self.assertFalse(self.w.mine.rows["fsr4"].control.isEnabled())
+
+    def test_tuning(self):
+        self.w.go("Tuning")
+        self.assertTrue(self.w.tune_buttons["Balanced"].isChecked())
+        self.assertFalse(self.w.apply.isEnabled())
+        with mock.patch.object(self.w, "keep", return_value=True):
+            self.w.tune_buttons["Quiet"].click()
+        self.assertEqual(self.lact.config, {"fan_control_enabled": False, "power_cap": 258.0, "voltage_offset": -40})
+        self.assertTrue(self.w.tune_buttons["Quiet"].isChecked())
+        self.w.slides["clock"].bar.setValue(100)
+        self.assertTrue(self.w.tune_buttons["Custom"].isChecked())
+        with mock.patch.object(self.w, "keep", return_value=False):
+            self.w.apply_tuning()
+        self.assertNotIn("gpu_clock_offsets", self.lact.config)
+        self.assertEqual(self.w.slides["clock"].bar.value(), 0)
+
+    def test_factory_reset_asks_first(self):
+        self.w.go("Tuning")
+        with mock.patch.object(self.w, "ask", return_value=False) as ask:
+            self.w.tune_buttons["Default"].click()
+        self.assertIn("-40 mV", ask.call_args[0][1])
+        self.assertEqual(self.lact.config["voltage_offset"], -40)
+        self.assertTrue(self.w.tune_buttons["Balanced"].isChecked())
+
+    def test_back_and_search(self):
+        self.w.go("Tuning"), self.w.go("Settings"), self.w.back()
+        self.assertEqual(self.w.now, "Tuning")
+        self.w.search.setText("alp")
+        self.assertEqual((self.w.now, [self.w.grid.item(i).isHidden() for i in range(2)]), ("Games", [False, True]))
 
     def test_text_size(self):
-        before = self.w.facts.fontMetrics().height()
+        self.w.show()
+        before = self.w.count.fontMetrics().height()
         with mock.patch.object(hub, "QSettings"):
             for _ in range(5):
                 self.w.text_size(1)
-        self.w.show()
-        self.assertGreater(self.w.facts.fontMetrics().height(), before)
-
-    def test_search(self):
-        self.w.search.setText("alp")
-        self.assertEqual([self.w.grid.item(i).isHidden() for i in range(2)], [False, True])
+        self.assertGreater(self.w.count.fontMetrics().height(), before)
 
     def test_steam_is_left_alone_during_a_game(self):
         self.steam.game_running.return_value = True

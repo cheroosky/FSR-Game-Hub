@@ -98,7 +98,7 @@ def locked(game: Game, ge: bool = True) -> dict[str, str]:
     """Settings this game can't use, each with the reason in plain words."""
     out = {}
     if not game.windows:
-        for key in ("fsr4", "frame_gen", "anti_lag", "upscale", "sharpen", "show_fsr"):
+        for key in ("fsr4", "frame_gen", "optiscaler", "anti_lag", "upscale", "sharpen", "show_fsr"):
             out[key] = "Only for Windows games. This one runs directly on Linux."
         return out
     if not game.method:
@@ -106,14 +106,15 @@ def locked(game: Game, ge: bool = True) -> dict[str, str]:
                                          if game.cheat and game.upscalers else "This game has no FSR 3.1, DLSS or XeSS to upgrade.")
     if not game.upscalers:              # games with Anti-Lag 2 practically always have an upscaler too
         out["anti_lag"] = "Only newer games have an Anti-Lag 2 option, and this one doesn't look like one of them."
-    if game.method == "fsr":
-        out["frame_gen"] = "Turn on frame generation in the game's own menu, if it has one."
-    elif not game.method:
-        out["frame_gen"] = out["fsr4"]
+    if not game.method:
+        out["frame_gen"] = out["optiscaler"] = out["fsr4"]
+    elif game.cheat:
+        out["optiscaler"] = f"Locked: this game uses {game.cheat}, and this could get you banned."
+        out["frame_gen"] = "Locked because of the anti-cheat. Use the game's own frame generation, if it has one."
     if game.cheat:
         out["sharpen"] = f"Locked: this game uses {game.cheat}, and this could get you banned."
     if not ge:
-        for key in ("fsr4", "frame_gen", "anti_lag", "upscale", "sharpen", "show_fsr"):
+        for key in ("fsr4", "frame_gen", "optiscaler", "anti_lag", "upscale", "sharpen", "show_fsr"):
             out.setdefault(key, "Needs GE-Proton. You can install it with ProtonPlus or ProtonUp-Qt.")
     return out
 

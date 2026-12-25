@@ -12,6 +12,7 @@ import shutil
 HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "fsr-game-hub"
 FPS_LIMITS = (0, 30, 40, 48, 60, 72, 90, 120, 144, 165, 240)
+VSYNC = {"Game decides": "", "Off": "immediate", "On": "fifo", "Enhanced": "mailbox"}
 OVERLAYS = {"Off": "", "FPS only": "fps_only", "Simple": "fps,frametime,gpu_stats,gpu_temp",
             "Full": "fps,frametime,frame_timing,gpu_stats,gpu_temp,gpu_power,gpu_core_clock,vram,cpu_stats,cpu_temp,ram"}
 
@@ -20,10 +21,13 @@ OVERLAYS = {"Off": "", "FPS only": "fps_only", "Simple": "fps,frametime,gpu_stat
 class Profile:
     fsr4: bool = False          # upgrade the game's upscaler to FSR 4
     frame_gen: bool = False     # extra frames, through OptiScaler
+    optiscaler: bool = False    # its own menu in the game, also when the game has FSR 3.1 itself
     anti_lag: bool = False
     upscale: bool = False       # sharpen a lower fullscreen resolution up to the screen (like RSR)
     sharpen: int = 0            # 0 to 100
     fps_limit: int = 0
+    vsync: str = "Game decides"
+    anisotropic: int = 0
     overlay: str = "Off"
     show_fsr: bool = False      # FSR's own on-screen label, the proof that it is active
     gamemode: bool = False
@@ -39,15 +43,17 @@ class Profile:
                 setattr(out, f.name, value)
         out.sharpen = min(100, max(0, out.sharpen))
         out.fps_limit = out.fps_limit if out.fps_limit in FPS_LIMITS else 0
+        out.vsync = out.vsync if out.vsync in VSYNC else "Game decides"
+        out.anisotropic = out.anisotropic if out.anisotropic in (0, 2, 4, 8, 16) else 0
         out.overlay = out.overlay if out.overlay in OVERLAYS else "Off"
         return out
 
 
 PRESETS = {
-    "Standard": Profile(),
+    "Default": Profile(),
     "Boost": Profile(fsr4=True, frame_gen=True, anti_lag=True, gamemode=True),
     "Quality": Profile(fsr4=True, anti_lag=True, gamemode=True),
-    "Quiet": Profile(fsr4=True, fps_limit=60),
+    "Eco": Profile(fsr4=True, fps_limit=60),
 }
 
 
@@ -65,6 +71,9 @@ def how_it_runs(profile: Profile) -> dict:
     return {k: v for k, v in asdict(profile).items() if k not in ("overlay", "show_fsr", "explain")}
 
 
+GLOBAL = "all games"
+
+
 class Store:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or CONFIG / "games.json"
@@ -76,14 +85,41 @@ class Store:
         except (OSError, ValueError):
             return {}
 
+    def has(self, app_id: str) -> bool:
+        return str(app_id) in self.read()
+
     def get(self, app_id: str) -> Profile:
-        return Profile.load(self.read().get(str(app_id), {}).get("profile", {}))
+        """A game's own settings, or the ones for all games."""
+        data = self.read()
+        entry = data.get(str(app_id)) or data.get(GLOBAL) or {}
+        return Profile.load(entry.get("profile", {}) if isinstance(entry, dict) else {})
+
+    def entry(self, app_id: str) -> dict:
+        """What the launcher needs for one game."""
+        data = self.read()
+        if app_id in data:
+            return data[app_id]
+        every = data.get(GLOBAL, {})
+        game = every.get("games", {}).get(app_id)
+        return {"profile": every.get("profile", {}), **game} if game else {}
+
+    def save_global(self, profile: Profile, games: dict[str, dict]) -> None:
+        self._write(GLOBAL, {"profile": asdict(profile), "games": games})
+
+    def forget(self, app_id: str) -> None:
+        self._write(str(app_id), None)
 
     def save(self, app_id: str, profile: Profile, method: str, game_dir: Path) -> None:
+        self._write(str(app_id), {"profile": asdict(profile), "method": method, "dir": str(game_dir)})
+
+    def _write(self, key: str, entry: dict | None) -> None:
         data = self.read()
         if self.path.exists() and not data and self.path.stat().st_size > 2:
             shutil.copy2(self.path, self.path.with_suffix(".broken"))      # unreadable: keep it, start fresh
-        data[str(app_id)] = {"profile": asdict(profile), "method": method, "dir": str(game_dir)}
+        if entry is None:
+            data.pop(key, None)
+        else:
+            data[key] = entry
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=1))
@@ -136,16 +172,15 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
     front: list[str] = []
     if proton:
         inject = not cheat              # never put foreign code into a game with anti-cheat
-        if profile.fsr4 and method in ("fsr", "optiscaler"):
-            if method == "fsr":
-                out["PROTON_FSR4_UPGRADE"] = "1"
-            elif inject:
-                out["PROTON_FSR4_UPGRADE"] = "1"
-                out["PROTON_USE_OPTISCALER"] = "1"
-                if profile.frame_gen:
-                    out["PROTON_OPTISCALER_CONFIG"] = "FrameGen.Enabled=true;FrameGen.FGInput=upscaler;FrameGen.FGOutput=fsrfg"
-            if profile.show_fsr:
-                out["PROTON_FSR4_INDICATOR"] = "1"
+        opti = inject and method and (profile.optiscaler or profile.frame_gen or (profile.fsr4 and method == "optiscaler"))
+        if profile.fsr4 and (method == "fsr" or opti):
+            out["PROTON_FSR4_UPGRADE"] = "1"
+        if opti:
+            out["PROTON_USE_OPTISCALER"] = "1"
+            if profile.frame_gen:
+                out["PROTON_OPTISCALER_CONFIG"] = "FrameGen.Enabled=true;FrameGen.FGInput=upscaler;FrameGen.FGOutput=fsrfg"
+        if profile.show_fsr and method:
+            out["PROTON_FSR4_INDICATOR"] = "1"
         if profile.anti_lag:
             out["LOW_LATENCY_LAYER"] = "1"
         if profile.upscale:
@@ -159,6 +194,11 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
             out["VKBASALT_CONFIG_FILE"] = str(conf)
         if profile.fps_limit:
             out["DXVK_FRAME_RATE"] = out["VKD3D_FRAME_RATE"] = str(profile.fps_limit)
+    if VSYNC[profile.vsync]:
+        out["MESA_VK_WSI_PRESENT_MODE"] = VSYNC[profile.vsync]
+        out["vblank_mode"] = "0" if profile.vsync == "Off" else "3"
+    if profile.anisotropic:
+        out["RADV_TEX_ANISO"] = str(profile.anisotropic)
     hud = OVERLAYS[profile.overlay]
     limit_natively = profile.fps_limit and not proton
     if (hud or limit_natively) and (mangohud := find_tool("mangohud", env)):

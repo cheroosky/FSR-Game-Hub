@@ -172,6 +172,19 @@ class Steam:
             apps = next((v for k, v in apps.items() if k.casefold() == key.casefold() and isinstance(v, dict)), {})
         return {i: next((v for k, v in (apps.get(i) or {}).items() if k.casefold() == "launchoptions"), "") for i in app_ids}
 
+    def played(self) -> dict[str, tuple[int, int]]:
+        """When each game was last played, and for how many minutes in total."""
+        path = self.user_config()
+        try:
+            node = core.load_vdf_file(path) if path else {}
+        except (OSError, core.HubError):
+            return {}
+        for key in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps"):
+            node = next((v for k, v in node.items() if k.casefold() == key.casefold() and isinstance(v, dict)), {})
+        def num(v):
+            return int(v) if isinstance(v, str) and v.isdigit() else 0
+        return {k: (num(v.get("LastPlayed")), num(v.get("Playtime"))) for k, v in node.items() if isinstance(v, dict)}
+
     def tools(self) -> dict[str, str]:
         """Which Proton was picked per game; "0" is the default for all games."""
         try:

@@ -1,25 +1,29 @@
 # FSR Game Hub
 
-AMD's Windows app has one page per game with a few switches. This is that for Linux and Steam: pick a game, pick a preset, play.
+AMD's Windows app, rebuilt for Linux: the same layout, with your Steam games, one-click presets, tuning, display and recording.
 
 ## What it does
 
-- **Your Steam games**, with their covers. Each one has its own settings.
-- **Presets**: Standard, Boost, Quality and Quiet. Each shows what it really turns on for that game.
-- **FSR 4**: upgrades games that have FSR 3.1. Games with only DLSS, XeSS or older FSR get it through OptiScaler.
-- **Frame generation** through OptiScaler (experimental). Games with their own use their own.
-- **Anti-Lag**, for games with an Anti-Lag 2 option.
-- **Resolution upscaling**: a lower fullscreen resolution, sharpened up to your screen.
-- **Sharpening, FPS limit, performance overlay, GameMode.**
-- **Performance page**: live graphs, and a power limit that goes back by itself unless you keep it.
+- **Home**: recently played games, live gauges, recording and display.
+- **Gaming > Games**: your Steam games with covers. Each one can have its own settings.
+- **Gaming > Graphics**: the same settings for all games at once.
+  - Presets: Boost, Quality, Eco and Default. Each says what it really turns on for that game.
+  - FSR 4 for games with FSR 3.1, and through OptiScaler for games with only DLSS, XeSS or older FSR.
+  - Frame generation (experimental) and the OptiScaler menu.
+  - Super Resolution, Anti-Lag, sharpening, FPS limit, V-Sync, anisotropic filtering, metrics overlay.
+- **Gaming > Display**: resolution, refresh rate, FreeSync, HDR, wide color and brightness (KDE Plasma).
+- **Record & Stream**: Instant Replay with [Serana](https://github.com/cheroosky/clipping-software-linux).
+- **Performance > Metrics**: live graphs of the graphics card, processor and memory.
+- **Performance > Tuning**: clock speed, voltage, memory, fan and power limit, with Quiet, Balanced and Rage presets. It all goes through [LACT](https://github.com/ilya-zlobintsev/LACT), changes only what you change, and goes back by itself unless you press Keep.
 
-A setting a game can't use is locked, and the row says why. The hub never says FSR 4 is running because of some files: turn on **Show FSR label** and look for FSR's own label in the game.
+A setting a game can't use is locked, and it says why. The hub never says FSR 4 is running because of some files: turn on **FSR Label** and look for FSR's own label in the game.
 
-## What it does not do
+## What Windows has and this doesn't
 
-- Frame generation for every game, like AMD's AFMF. On Linux that is lsfg-vk, which needs Lossless Scaling from Steam.
-- Anti-Lag for every game. Only games that support Anti-Lag 2.
-- Fans, clocks and voltage. LACT does those, and there is a button for it.
+- Fluid Motion Frames in every game. On Linux that is lsfg-vk, which needs Lossless Scaling from Steam.
+- Anti-Lag in every game. Here it only works in games with an Anti-Lag 2 option.
+- Radeon Boost, Noise Suppression, the stress test, automatic overclocking, and streaming without OBS.
+- Ryzen power limits (PPT, TDC, EDC). AMD's Linux driver for them is not in the kernel yet.
 
 ## How it works
 
@@ -33,7 +37,8 @@ After that a game's settings are looked up each time it starts. If the hub is mi
 
 - An AMD graphics card, Steam (not the Flatpak one), Python and PySide6
 - [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) for FSR 4, Anti-Lag, upscaling and sharpening
-- Optional: MangoHud, GameMode, [LACT](https://github.com/ilya-zlobintsev/LACT), What Lagged
+- [LACT](https://github.com/ilya-zlobintsev/LACT) for tuning
+- Optional: MangoHud, GameMode, What Lagged, Serana
 
 FSR 4 is made for RX 9000 cards.
 
