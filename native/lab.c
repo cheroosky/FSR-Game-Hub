@@ -2,6 +2,7 @@
  *
  *   fgh-lab render SCENE W H COUNT FILE     draw a test film (raw RGBA)
  *   fgh-lab test FILE W H COUNT MODE [OUT]  leave out every second frame, invent it, compare
+ *   fgh-lab train FIRST FILMS FRAMES W H FILE   films to teach the upscaler with
  *   fgh-lab stress SECONDS                  full load with a check on every result; prints one JSON line per second */
 #include "fg.h"
 #include "shaders.h"
@@ -109,7 +110,7 @@ static job compute(const uint32_t *code, size_t size, const buf *b, uint32_t n)
     VkDescriptorSetLayoutCreateInfo si = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = lb };
     VkDescriptorSetLayout sl;
     OK(vkCreateDescriptorSetLayout(dev, &si, NULL, &sl));
-    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 64 };
     VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
     OK(vkCreatePipelineLayout(dev, &li, NULL, &j.l));
     VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = code };
@@ -131,11 +132,11 @@ static job compute(const uint32_t *code, size_t size, const buf *b, uint32_t n)
     }
     return j;
 }
-static void go(const job *j, const void *args, uint32_t x, uint32_t y)
+static void go(const job *j, const void *args, uint32_t bytes, uint32_t x, uint32_t y)
 {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, j->p);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, j->l, 0, 1, &j->s, 0, NULL);
-    vkCmdPushConstants(cmd, j->l, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, args);
+    vkCmdPushConstants(cmd, j->l, VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes, args);
     vkCmdDispatch(cmd, x, y, 1);
     VkMemoryBarrier b = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, NULL, 0, NULL);
@@ -151,8 +152,41 @@ static int render(char **a)
     job j = compute(scene_spv, sizeof scene_spv, &b, 1);
     for (int i = 0; i < n; i++) {
         struct { int w, h, s; float t; } p = { w, h, scene, (float)i / 120.0f };
-        begin(), go(&j, &p, ((uint32_t)w + 7) / 8, ((uint32_t)h + 7) / 8), finish();
+        begin(), go(&j, &p, sizeof p, ((uint32_t)w + 7) / 8, ((uint32_t)h + 7) / 8), finish();
         fwrite(b.at, 4, (size_t)w * (size_t)h, f);
+    }
+    return fclose(f);
+}
+
+static float halton(int i, int base)
+{
+    float f = 1, r = 0;
+    for (; i; i /= base) f /= (float)base, r += f * (float)(i % base);
+    return r - 0.5f;
+}
+
+/* Writes films for the upscaler: per frame the small picture, its motion and depth, then the perfect picture at twice the size.
+ * With a small W and H each film is a random cut-out of a 1280x720 picture. */
+static int train(char **a)
+{
+    int first = atoi(a[0]), films = atoi(a[1]), frames = atoi(a[2]), w = atoi(a[3]), h = atoi(a[4]);
+    FILE *f = fopen(a[5], "wb");
+    if (!f) die("Can't write the films");
+    setup();
+    buf b = buffer((VkDeviceSize)w * (VkDeviceSize)h * 16, true);
+    job j = compute(train_spv, sizeof train_spv, &b, 1);
+    for (int n = first; n < first + films; n++) {
+        srand((unsigned)n * 7919u + 1u);
+        int x = w < 1280 ? rand() % (1280 - w) : 0, y = h < 720 ? rand() % (720 - h) : 0;
+        for (int i = 0; i < frames; i++) {
+            struct { int w, h, x, y, vw, vh; float jx, jy, t, before, seed; int samples; } p =
+                { w, h, x, y, 1280, 720, halton(i % 16 + 1, 2), halton(i % 16 + 1, 3), (float)i / 60.0f, (float)(i ? i - 1 : 0) / 60.0f, (float)n * 0.6180f + 0.1f, 1 };
+            begin(), go(&j, &p, sizeof p, ((uint32_t)w + 7) / 8, ((uint32_t)h + 7) / 8), finish();
+            fwrite(b.at, 4, (size_t)w * (size_t)h * 3, f);
+            p.w *= 2, p.h *= 2, p.x *= 2, p.y *= 2, p.vw *= 2, p.vh *= 2, p.samples = 4;
+            begin(), go(&j, &p, sizeof p, ((uint32_t)w + 3) / 4, ((uint32_t)h + 3) / 4), finish();
+            fwrite(b.at, 4, (size_t)w * (size_t)h * 4, f);
+        }
     }
     return fclose(f);
 }
@@ -292,7 +326,7 @@ static int stress(int seconds)
     while (!stop && now() - start < seconds) {
         double t = now();
         struct { uint32_t n, r, c, s; } work = { count, rounds, 0, seed++ }, check = { count, 0, 1, 0 };
-        begin(), go(&j, &work, count / 64, 1), go(&j, &check, count / 64, 1), finish();
+        begin(), go(&j, &work, sizeof work, count / 64, 1), go(&j, &check, sizeof check, count / 64, 1), finish();
         t = now() - t;
         /* short bursts, so that the desktop stays usable */
         if (t < 0.006 && rounds < 1u << 16) rounds += rounds / 4;
@@ -310,6 +344,7 @@ static int stress(int seconds)
 int main(int c, char **v)
 {
     if (c == 7 && !strcmp(v[1], "render")) return render(v + 2);
+    if (c == 8 && !strcmp(v[1], "train")) return train(v + 2);
     if (c >= 7 && !strcmp(v[1], "test")) return test(c - 2, v + 2);
     if (c >= 2 && !strcmp(v[1], "boost")) return boost(1, c == 2);
     if (c == 2 && !strcmp(v[1], "formats")) return formats();

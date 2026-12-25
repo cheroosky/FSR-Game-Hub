@@ -2,7 +2,7 @@ CC ?= cc
 OUT ?= build
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-const-variable -fvisibility=hidden -I$(OUT)
-SHADERS = luma flow smooth still between cut scene stress
+SHADERS = luma flow smooth still between cut scene train stress
 
 all: $(OUT)/fgh-lab $(OUT)/libfsr-game-hub.so $(OUT)/fsr-game-hub.json
 
