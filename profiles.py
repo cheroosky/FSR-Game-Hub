@@ -170,6 +170,12 @@ def find_tool(name: str, env: dict) -> str:
     return shutil.which(name, path=f"{env.get('PATH', '')}:{more}") or ""
 
 
+def low_latency_safe(proton: str) -> bool:
+    """Before GE-Proton11-19 its low latency layer could hang AMD cards (their issue 1118)."""
+    m = re.search(r"GE-Proton(\d+)-(\d+)", proton)
+    return not m or (int(m[1]), int(m[2])) >= (11, 19)
+
+
 def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat: str = "", folder: Path | None = None) -> tuple[dict, list[str]]:
     """The extra environment and the programs to put in front of the game's own command."""
     folder = folder or CONFIG
@@ -192,7 +198,7 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
         others = bool(profile.ai_frames and method == "fsr" or opti and profile.frame_gen)
         if profile.show_fsr and method:
             out["PROTON_FSR4_INDICATOR"] = "1"
-        if profile.anti_lag:            # GE-Proton's own, for games with an Anti-Lag 2 option
+        if profile.anti_lag and low_latency_safe(" ".join(argv)):      # GE-Proton's own, for games with an Anti-Lag 2 option
             out["LOW_LATENCY_LAYER"] = "1"
         if profile.upscale:
             out["WINE_FULLSCREEN_FSR"] = "1"

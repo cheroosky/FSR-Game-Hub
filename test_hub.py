@@ -109,6 +109,11 @@ class Launching(Temp):
             env, _ = self.plan(argv=argv, cheat="BattlEye", any_frames=True, anti_lag=True, anti_lag_max=True, boost=True)
             self.assertFalse([k for k in env if k.startswith("FGH")])
 
+    def test_the_low_latency_layer_that_hangs_amd_cards_stays_off(self):
+        for name, on in (("GE-Proton11-17-x86_64", False), ("GE-Proton11-19", True), ("GE-Proton12-1", True), ("Proton Experimental", True)):
+            env, _ = self.plan(argv=[*PROTON[:4], f"/x/{name}/proton", "waitforexitandrun", "game.exe"], anti_lag=True)
+            self.assertEqual("LOW_LATENCY_LAYER" in env, on, name)
+
     def test_only_one_kind_of_extra_frames(self):
         self.assertNotIn("FGH_FRAME_GEN", self.plan("optiscaler", frame_gen=True, any_frames=True)[0])
         env, _ = self.plan("fsr", ai_frames=True, any_frames=True)

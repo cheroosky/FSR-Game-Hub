@@ -20,7 +20,7 @@ import gpu
 import hub_core as core
 import library
 import native
-from profiles import FPS_LIMITS, OVERLAYS, PRESETS, VSYNC, Profile, Store, describe, find_tool, how_it_runs
+from profiles import FPS_LIMITS, OVERLAYS, PRESETS, VSYNC, Profile, Store, describe, find_tool, how_it_runs, low_latency_safe
 from steam_config import Steam, SteamError, hook, install_shim, is_hooked, unhook
 from system import CpuMode, NoiseFilter, Recorder, Screen, shader_caches
 from widgets import Card, Choice, Covers, Gauge, Graph, Hero, Row, Slide, Switch, Tile, label, style
@@ -777,7 +777,10 @@ class Window(QMainWindow):
                 (("explain", "what-lagged", "What Lagged"), ("gamemode", "gamemoderun", "GameMode"), ("overlay", "mangohud", "MangoHud")) if not find_tool(tool, os.environ)}
 
     def locks(self, game: library.Game) -> dict[str, str]:
-        return {**library.locked(game, bool(self.ge)), **self.missing()}
+        out = {**library.locked(game, bool(self.ge)), **self.missing()}
+        if game.windows and game.cheat and not low_latency_safe(self.ge):     # only GE-Proton's own Anti-Lag is allowed in these games
+            out.setdefault("anti_lag", "Needs GE-Proton11-19 or newer. With older ones this can freeze AMD cards.")
+        return out
 
     def fill(self, view: QListWidget, games: list[library.Game]) -> None:
         view.clear()
