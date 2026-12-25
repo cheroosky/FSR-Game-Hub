@@ -31,6 +31,16 @@ class Game:
     cheat: str = ""
     frames: bool = False                # has FSR 3.1 frame generation of its own
     old_install: Path | None = None     # folder where an older hub copied OptiScaler files
+    # the rest is for games outside Steam, see elsewhere.py
+    source: str = "Steam"
+    command: list[str] = field(default_factory=list)
+    actions: list[tuple[str, list[str]]] = field(default_factory=list)      # other ways to start it
+    icon: str = ""
+    runner: str = ""
+    proton: str = ""
+    missing: bool = False               # there is a shortcut, but the game's files are gone
+    own_overlay: bool = False
+    own_dlls: bool = False
 
     @property
     def method(self) -> str:

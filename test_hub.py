@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import elsewhere
 import gpu
 import library
 import native
@@ -265,6 +267,129 @@ class Library(Temp):
         self.assertIn("directly on Linux", library.locked(self.look())["fsr4"])
 
 
+class Elsewhere(Temp):
+    """Games outside Steam, in a made-up home folder."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(elsewhere, "HOME", self.dir)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.shelf = elsewhere.Shelf(self.dir / "library.json")
+
+    def script(self, name, text):
+        p = self.file(name, ("#!/bin/sh\n" + text).encode())
+        p.chmod(0o755)
+        return p
+
+    def entry(self, name, command, title="Some Game", more="", kinds="Game;ActionGame;"):
+        return self.file(f"share/applications/{name}.desktop", f"[Desktop Entry]\nType=Application\nName={title}\nExec={command}\nCategories={kinds}\n{more}".encode())
+
+    def find(self):
+        return {g.name: g for g in elsewhere.installed(self.shelf, "GE-Proton11-17", dirs=[self.dir / "share"], home=self.dir)}
+
+    def test_menu_entry_leads_through_its_scripts_to_the_game(self):
+        self.file("Stuff/Big Game/bin/game.exe")
+        inner = self.script("tools/start.sh", 'PROTONPATH=/x/GE-Proton11-16\ncd "$HOME/Stuff/Big Game/bin"\numu-run ./game.exe\n')
+        self.entry("big", self.script("outer.sh", f'exec "{inner}"\n'), "Big & Loud")
+        g = self.find()["Big & Loud"]
+        self.assertEqual((g.dir, g.runner, g.proton, g.windows, g.missing), (self.dir / "Stuff/Big Game", "ge", "GE-Proton11-16", True, False))
+
+    def test_a_shortcut_without_its_game_says_so(self):
+        self.entry("gone", self.script("gone.sh", f"cd '{self.dir}/Games/Gone'\nproton run '{self.dir}/Games/Gone/gone.exe'\n"), "Gone")
+        g = self.find()["Gone"]
+        self.assertTrue(g.missing)
+        self.assertEqual(library.fit(PRESETS["Boost"], elsewhere.locks(g)), Profile())
+
+    def test_programs_that_are_not_games_stay_out(self):
+        run = self.script("a.sh", "true\n")
+        self.entry("steamgame", "steam steam://rungameid/5", "On Steam")
+        self.entry("tool", run, "Tool", kinds="Game;Utility;")
+        self.entry("hub", run, "Some Launcher")
+        self.entry("hidden", run, "Hidden", "NoDisplay=true\n")
+        self.entry("dead", self.dir / "nothing", "Dead")
+        self.entry("broken", '"unclosed', "Broken")
+        self.file("share/applications/odd.desktop", b"\xff\xfe not a menu entry")
+        self.assertEqual(self.find(), {})
+
+    def test_launchers_with_their_own_frame_generation_are_left_alone(self):
+        self.file("G/bin/big.exe")
+        run = self.script("own.sh", f"cd '{self.dir}/G'\nexport FRAME_GENERATION=mvfg PROTONPATH=GE-Proton11-17\n./run.sh big.exe\n")
+        self.entry("own", run, "Own", f"Actions=Fast;Lost;\n[Desktop Action Fast]\nName=Fast mode\nExec={run} --fast\n")
+        g = self.find()["Own"]
+        self.assertEqual((g.runner, g.actions), ("own", [("Fast mode", [str(run), "--fast"])]))
+        self.assertEqual(library.fit(PRESETS["Boost"], elsewhere.locks(g)), Profile())
+        command, env, _ = elsewhere.plan(g, PRESETS["Boost"], {"A": "1"}, g.actions[0][1])
+        self.assertEqual((command, env), ([str(run), "--fast"], {"A": "1"}))
+
+    def test_settings_reach_a_ge_proton_launcher(self):
+        g = library.Game("a", "A", self.dir, True, ["FSR 3.1"], source="App menu", command=["/x/a.sh"], runner="ge", proton="GE-Proton11-16")
+        command, env, _ = elsewhere.plan(g, Profile(fsr4=True, anti_lag=True), {})
+        self.assertEqual((command, env["PROTON_FSR4_UPGRADE"]), (["/x/a.sh"], "1"))
+        self.assertNotIn("LOW_LATENCY_LAYER", env)      # 11-16 can hang AMD cards with it
+        g.cheat = "BattlEye"
+        self.assertNotIn("ENABLE_VKBASALT", elsewhere.plan(g, Profile(sharpen=60), {})[1])
+        g.runner = "proton"
+        self.assertIn("fsr4", elsewhere.locks(g))
+
+    def test_mods_and_overlays_of_the_launcher_are_respected(self):
+        g = library.Game("a", "A", self.dir, True, ["DLSS"], source="App menu", runner="ge", own_dlls=True, own_overlay=True)
+        self.assertLessEqual({"fsr4", "optiscaler", "frame_gen", "overlay"}, elsewhere.locks(g).keys())
+        self.assertNotIn("sharpen", elsewhere.locks(g))
+
+    def test_same_game_once_and_other_ways_to_start_it(self):
+        self.file("Games/Thing/thing.exe")
+        a, b = (self.script(f"Games/{n}.sh", f"cd '{self.dir}/Games/Thing'\nproton run ./thing.exe\n") for n in ("a", "b"))
+        self.entry("thing", a, "The Thing")
+        found = self.find()
+        self.assertEqual(list(found), ["The Thing"])
+        self.assertEqual(found["The Thing"].actions, [("b", [str(b)])])
+        steam = [library.Game("1", "Thing", self.dir / "Games/Thing")]
+        self.assertEqual(elsewhere.installed(self.shelf, "", steam, [self.dir / "share"], self.dir), [])
+
+    def test_a_plain_game_folder_starts_with_umu(self):
+        self.file("Games/Loose Game/setup.exe"), self.file("Games/_old/old.exe")
+        self.assertEqual(self.find(), {})
+        exe = self.file("Games/Loose Game/Loose Game.exe")
+        with mock.patch.object(elsewhere, "find_tool", return_value="/bin/umu-run"):
+            g = self.find()["Loose Game"]
+        command, env, folder = elsewhere.plan(g, Profile(), {})
+        self.assertEqual((command, folder, env["PROTONPATH"]), (["/bin/umu-run", str(exe)], exe.parent, "GE-Proton11-17"))
+        self.assertIn("loose-game", env["WINEPREFIX"])
+
+    def test_lutris(self):
+        db = self.file(".local/share/lutris/pga.db", b"")
+        (self.dir / "L").mkdir()
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE games (id INTEGER, name TEXT, runner TEXT, directory TEXT, installed INTEGER)")
+        con.executemany("INSERT INTO games VALUES (?,?,?,?,?)", [(1, "Lu", "wine", str(self.dir / "L"), 1), (2, "No", "wine", "", 0), (3, "St", "steam", "", 1)])
+        con.commit(), con.close()
+        found = self.find()
+        self.assertEqual({n: (g.command, g.runner, g.missing) for n, g in found.items()}, {"Lu": (["lutris", "lutris:rungameid/1"], "own", False)})
+
+    def test_heroic(self):
+        (self.dir / "E").mkdir()
+        self.file(".config/heroic/legendaryConfig/legendary/installed.json", json.dumps({"abc": {"title": "Epic One", "install_path": str(self.dir / "E"), "platform": "Windows"}}).encode())
+        self.file(".config/heroic/gog_store/installed.json", json.dumps({"installed": [{"appName": "7", "install_path": str(self.dir / "gone"), "platform": "linux"}]}).encode())
+        self.file(".config/heroic/store_cache/gog_library.json", json.dumps({"games": [{"app_name": "7", "title": "Gog One"}]}).encode())
+        self.file(".config/heroic/sideload_apps/library.json", b"broken")
+        found = self.find()
+        self.assertEqual((found["Epic One"].command, found["Epic One"].windows, found["Epic One"].missing), (["xdg-open", "heroic://launch/legendary/abc"], True, False))
+        self.assertTrue(found["Gog One"].missing)
+
+    def test_added_and_hidden(self):
+        exe = self.file("far/away/Mine/mine.exe")
+        self.shelf.add(exe), self.shelf.add(exe)
+        g = self.find()["Mine"]
+        self.assertEqual((g.source, g.dir), ("Added by you", exe.parent))
+        self.shelf.hide(g)
+        self.assertEqual(self.find(), {})
+        self.shelf.show_all()
+        self.assertEqual(list(self.find()), ["Mine"])
+        self.shelf.path.write_text("[broken")
+        self.assertEqual(self.find(), {})
+
+
 class FakeLact:
     """Answers like LACT 0.10 and remembers what it was told."""
 
@@ -468,6 +593,29 @@ class WindowTest(Temp):
             self.w.go(name)
         self.assertFalse(self.w.store.path.exists())
         self.assertNotIn("set_gpu_config", self.lact.seen)
+
+    def test_games_outside_steam(self):
+        mine = library.Game("app:mine", "Mine", self.dir / "m", True, source="App menu", command=["/x/mine"], runner="own", actions=[("Fast & loud", ["/x/mine", "--fast"])])
+        gone = library.Game("app:gone", "Gone", self.dir / "n", True, source="App menu", command=["/x/gone"], runner="ge", missing=True)
+        self.w.show_games([self.a, self.b, mine, gone])
+        self.assertEqual(self.w.grid.count(), 4)
+        self.assertEqual(set(self.w.waiting()[0]), {"1", "2"})              # Steam is only told about Steam's games
+        with mock.patch.object(hub.elsewhere, "start") as run:
+            self.w.open_game(mine)
+            self.w.play_button.click()
+            self.w.ways.menu().actions()[0].trigger()
+            self.assertEqual([c.args[1:] for c in run.call_args_list], [(Profile(), None), (Profile(), ["/x/mine", "--fast"])])
+            self.assertTrue(self.w.mine.isHidden())
+            self.w.open_game(gone)
+            self.assertFalse(self.w.play_button.isEnabled())
+        self.start.assert_not_called()
+        self.w.hide_game()
+        self.assertEqual([g.name for g in self.w.games], ["Alpha", "Beta", "Mine"])
+        self.w.open_game(self.a)
+        self.assertTrue(self.w.hide_button.isHidden())
+        self.assertFalse(self.w.mine.isHidden())
+        self.w.play_button.click()
+        self.start.assert_called_once_with("steam", "steam://rungameid/1")
 
     def test_settings_for_all_games(self):
         self.w.go("Graphics")

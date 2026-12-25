@@ -176,10 +176,12 @@ def low_latency_safe(proton: str) -> bool:
     return not m or (int(m[1]), int(m[2])) >= (11, 19)
 
 
-def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat: str = "", folder: Path | None = None) -> tuple[dict, list[str]]:
+def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat: str = "", folder: Path | None = None,
+                proton: bool | None = None) -> tuple[dict, list[str]]:
     """The extra environment and the programs to put in front of the game's own command."""
     folder = folder or CONFIG
-    proton = any(Path(a).name == "proton" for a in argv)
+    if proton is None:                  # Steam names it in the command. Launchers outside Steam start it themselves
+        proton = any(Path(a).name == "proton" for a in argv)
     out: dict[str, str] = {}
     front: list[str] = []
     inject = not cheat                  # never put foreign code into a game with anti-cheat

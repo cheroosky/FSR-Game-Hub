@@ -1,11 +1,11 @@
 # FSR Game Hub
 
-AMD's Windows app, rebuilt for Linux: the same layout, with your Steam games, one-click presets, tuning, display and recording.
+AMD's Windows app, rebuilt for Linux: the same layout, with your games, one-click presets, tuning, display and recording.
 
 ## What it does
 
 - **Home**: recently played games, live gauges, recording and display.
-- **Gaming > Games**: your Steam games with covers. Each one can have its own settings.
+- **Gaming > Games**: your games with covers, from Steam and elsewhere. Each one can have its own settings.
 - **Gaming > Graphics**: the same settings for all games at once.
   - Presets: Boost, Quality, Eco and Default. Each says what it really turns on for that game.
   - FSR 4 for games with FSR 3.1, and through OptiScaler for games with only DLSS, XeSS or older FSR.
@@ -17,6 +17,16 @@ AMD's Windows app, rebuilt for Linux: the same layout, with your Steam games, on
 - **Performance > Tuning**: clock speed, voltage, memory, fan and power limit, with Quiet, Balanced and Rage presets. It all goes through [LACT](https://github.com/ilya-zlobintsev/LACT), changes only what you change, and goes back by itself unless you press Keep.
 
 A setting a game can't use is locked, and it says why. The hub never says FSR 4 is running because of some files: turn on **FSR Label** and look for FSR's own label in the game.
+
+## Games outside Steam
+
+The hub finds them by itself: games in your app menu, Lutris, Heroic, launch scripts in `~/Games`, and game folders in `~/Games`. For anything else there is **Add a game**, and **Hide** takes one out again.
+
+- Start them from the hub to use its settings. They work when the game's launcher uses GE-Proton.
+- A launcher with frame generation of its own is left alone. Its other modes are under **More ways to play**.
+- A shortcut whose game is gone says **Not installed**.
+- A game folder without a launcher is started with [umu](https://github.com/Open-Wine-Components/umu-launcher).
+- Games from Lutris and Heroic keep the settings from there.
 
 ## Extra frames, Anti-Lag and Boost in any game
 
@@ -41,7 +51,7 @@ Makes a second microphone called "Noise Suppressed Mic" with [RNNoise](https://g
 
 ## How it works
 
-You press **Set up Steam** once. Steam closes, the hub puts its small launcher into your games' launch options, and Steam opens again. What you had there stays, a backup goes to `~/.local/share/fsr-game-hub/steam-backups`, and **Undo** in Settings takes the launcher out. Steam's files are only written while Steam is closed, and only if reading the result back shows that nothing else changed.
+For Steam games you press **Set up Steam** once. Steam closes, the hub puts its small launcher into your games' launch options, and Steam opens again. What you had there stays, a backup goes to `~/.local/share/fsr-game-hub/steam-backups`, and **Undo** in Settings takes the launcher out. Steam's files are only written while Steam is closed, and only if reading the result back shows that nothing else changed.
 
 After that a game's settings are looked up each time it starts. If the hub is missing or broken, the game just starts as normal. Nothing is copied into your game folders. The first start with FSR 4 can take longer, because GE-Proton downloads AMD's files.
 

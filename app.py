@@ -12,10 +12,11 @@ import sys
 import time
 
 from PySide6.QtCore import QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtGui import QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QListView, QListWidget,
+                               QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
+import elsewhere
 import gpu
 import hub_core as core
 import library
@@ -35,17 +36,26 @@ ICONS = {"Default": "check", "Boost": "bolt", "Quality": "picture", "Eco": "leaf
 class Scan(QThread):
     done = Signal(list)
 
+    def __init__(self, shelf: elsewhere.Shelf, ge: str) -> None:
+        super().__init__()
+        self.shelf, self.ge = shelf, ge
+
     def run(self) -> None:
-        games = []
+        found, games = [], []
         try:
-            for game in library.installed():
-                try:
-                    games.append(library.inspect(game))
-                except OSError:
-                    games.append(game)
-        except core.HubError:
+            found = library.installed()
+        except (core.HubError, OSError):
             pass
-        self.done.emit(games)
+        try:
+            found += elsewhere.installed(self.shelf, self.ge, found)
+        except (core.HubError, OSError):        # a problem out there must not hide the Steam games
+            pass
+        for game in found:
+            try:
+                games.append(library.inspect(game))
+            except OSError:
+                games.append(game)
+        self.done.emit(sorted(games, key=lambda g: (g.missing, g.name.casefold())))
 
 
 class SteamJob(QThread):
@@ -237,6 +247,23 @@ class Options(QWidget):
         self.changed.emit()
 
 
+def icon_cover(name: str) -> QPixmap:
+    """A cover for a game that only has an icon."""
+    if not name:
+        return QPixmap()
+    icon = QPixmap(name) if name.startswith("/") else QIcon.fromTheme(name).pixmap(256, 256)
+    if icon.isNull():
+        return QPixmap()
+    cover = QPixmap(320, 480)
+    cover.fill(Qt.GlobalColor.transparent)
+    p = QPainter(cover)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    small = icon.scaled(200, 200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    p.drawPixmap((320 - small.width()) // 2, (480 - small.height()) // 2, small)
+    p.end()
+    return cover
+
+
 def preset_of(profile: Profile, locks: dict[str, str]) -> str:
     return next((n for n, p in PRESETS.items() if how_it_runs(library.fit(p, locks)) == how_it_runs(library.fit(profile, locks))), "Custom")
 
@@ -249,6 +276,7 @@ class Window(QMainWindow):
         self.resize(1240, 860)
         self.setMinimumSize(1000, 600)
         self.store = store or Store()
+        self.shelf = elsewhere.Shelf(self.store.path.with_name("library.json"))
         root = library.steam_root()
         self.steam = steam or (Steam(root) if root else None)
         self.games: list[library.Game] = []
@@ -305,7 +333,7 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.read_sensors)
         self.timer.start(1000)
         self.read_sensors()
-        self.scan = Scan()
+        self.scan = Scan(self.shelf, self.ge)
         self.scan.done.connect(self.show_games)
         if scan:
             self.refresh()
@@ -457,7 +485,10 @@ class Window(QMainWindow):
         self.notice = self._notice()
         box.addWidget(self.notice)
         self.count = label("Looking for your games...", muted=True)
-        box.addWidget(self.count)
+        line = QHBoxLayout()
+        line.addWidget(self.count, 1)
+        line.addWidget(button("Add a game", self.add_game))
+        box.addLayout(line)
         self.grid = self._list(QSize(172, 316))
         self.grid.setAccessibleName("Your games")
         box.addWidget(self.grid, 1)
@@ -472,7 +503,13 @@ class Window(QMainWindow):
         line.addWidget(self.facts, 1)
         self.reset = button("Use settings for all games", self.forget_game)
         line.addWidget(self.reset)
-        line.addWidget(button("Play", self.play, main=True))
+        self.hide_button = button("Hide", self.hide_game)
+        line.addWidget(self.hide_button)
+        self.ways = QPushButton("More ways to play")
+        self.ways.setMenu(QMenu(self.ways))
+        line.addWidget(self.ways)
+        self.play_button = button("Play", self.play, main=True)
+        line.addWidget(self.play_button)
         box.addLayout(line)
         self.game_notice = self._notice()
         box.addWidget(self.game_notice)
@@ -740,7 +777,8 @@ class Window(QMainWindow):
         lact = button("Open LACT", lambda: start("lact"))
         lact.setEnabled(shutil.which("lact") is not None)
         two_columns(box, [self.steam_row, undo, ge, Row("LACT", "Does the tuning. Open it for fan curves and more.", lact), Row("Text size", "Also Ctrl and + or −.", sizes),
-                          Row("Your games", "Look for games again. Also Ctrl+R.", button("Refresh", self.refresh))])
+                          Row("Your games", "Look for games again. Also Ctrl+R.", button("Refresh", self.refresh)),
+                          Row("Hidden games", "Bring back the games you hid from the library.", button("Show all", self.show_hidden))])
         box.addWidget(label("Not made by AMD or Valve. FSR and Radeon are AMD's names.", "small"))
         box.addStretch()
         return area
@@ -753,7 +791,7 @@ class Window(QMainWindow):
 
     def show_games(self, games: list[library.Game]) -> None:
         self.games = games
-        self.times = self.steam.played() if self.steam else {}
+        self.times = (self.steam.played() if self.steam else {}) | self.shelf.times()
         self.read_steam()
         if self.store.has("all games"):         # new games follow the settings for all games
             self.save_global()
@@ -763,7 +801,14 @@ class Window(QMainWindow):
             again = next((g for g in games if g.app_id == self.game.app_id), None)
             self.open_game(again) if again else self.go("Games")
 
-    def cover(self, app_id: str) -> QPixmap:
+    @property
+    def steam_games(self) -> list[library.Game]:
+        return [g for g in self.games if g.source == "Steam"]
+
+    def cover(self, game: library.Game) -> QPixmap:
+        app_id = game.app_id
+        if app_id not in self.covers and game.source != "Steam":
+            self.covers[app_id] = icon_cover(game.icon)
         if app_id not in self.covers:
             path = library.artwork(self.steam.root, app_id, "capsule") if self.steam else None
             art = QPixmap(str(path)) if path else QPixmap()
@@ -778,7 +823,9 @@ class Window(QMainWindow):
 
     def locks(self, game: library.Game) -> dict[str, str]:
         out = {**library.locked(game, bool(self.ge)), **self.missing()}
-        if game.windows and game.cheat and not low_latency_safe(self.ge):     # only GE-Proton's own Anti-Lag is allowed in these games
+        if game.source != "Steam":
+            out |= elsewhere.locks(game)
+        if game.windows and game.cheat and not low_latency_safe(game.proton or self.ge):     # only GE-Proton's own Anti-Lag is allowed in these games
             out.setdefault("anti_lag", "Needs GE-Proton11-19 or newer. With older ones this can freeze AMD cards.")
         return out
 
@@ -787,11 +834,11 @@ class Window(QMainWindow):
         for game in games:
             locks, profile = self.locks(game), self.store.get(game.app_id)
             name, fsr = preset_of(profile, locks), "fsr4" not in locks
-            state = ("FSR 4 on" if profile.fsr4 else "FSR 4 available") if fsr else name
+            state = "Not installed" if game.missing else ("FSR 4 on" if profile.fsr4 else "FSR 4 available") if fsr else "Own launcher" if game.runner == "own" else name
             minutes = self.times.get(game.app_id, (0, 0))[1]
-            played = f"{minutes / 60:.0f} hours" if minutes >= 120 else f"{minutes} min" if minutes else "Not played yet"
+            played = f"{minutes / 60:.0f} hours" if minutes >= 120 else f"{minutes} min" if minutes else "Not played yet" if game.source == "Steam" else game.source
             item = QListWidgetItem(game.name)
-            item.setData(Qt.ItemDataRole.UserRole, (game, self.cover(game.app_id), state, played))
+            item.setData(Qt.ItemDataRole.UserRole, (game, self.cover(game), state, played))
             item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{game.name}, {state}, {played}")
             item.setSizeHint(view.itemDelegate().size)
             view.addItem(item)
@@ -818,7 +865,7 @@ class Window(QMainWindow):
             item = self.grid.item(i)
             item.setHidden(want not in item.text().casefold())
             shown += not item.isHidden()
-        self.count.setText(f"Library ({shown})" if self.games else "No Steam games found on this PC.")
+        self.count.setText(f"Library ({shown})" if self.games else "No games found on this PC. Use Add a game.")
 
     def open_item(self, item: QListWidgetItem) -> None:
         if self.now in ("Games", "Home"):
@@ -827,7 +874,8 @@ class Window(QMainWindow):
     def open_game(self, game: library.Game) -> None:
         self.go("Game")
         self.game = game
-        path = library.artwork(self.steam.root, game.app_id, "hero") if self.steam else None
+        steam = game.source == "Steam"
+        path = library.artwork(self.steam.root, game.app_id, "hero") if self.steam and steam else None
         self.hero.show_game(QPixmap(str(path)) if path else QPixmap(), game.name)
         facts = ["Windows game" if game.windows else "Linux game"]
         last, _ = self.times.get(game.app_id, (0, 0))
@@ -838,9 +886,25 @@ class Window(QMainWindow):
             facts.append("Has " + ", ".join(game.upscalers))
         if game.cheat:
             facts.append(f"Uses {game.cheat}")
+        if not steam:
+            facts = ["Not installed: the shortcut is there, but the game's files are gone"] if game.missing else [*facts, game.source]
+        self.play_button.setEnabled(steam or bool(game.command) and not game.missing)
+        self.play_button.setToolTip("" if steam or game.command else "Needs umu-launcher, which is not installed.")
+        self.hide_button.setVisible(not steam)
+        self.ways.setVisible(bool(game.actions) and not game.missing)
+        self.ways.menu().clear()
+        for name, command in game.actions:
+            self.ways.menu().addAction(name.replace("&", "&&"), lambda c=command: self.play(c))
+        self.state.setText("Changes are saved right away and work the next time you start the game." if steam else
+                           "Install the game again, or hide it from your library." if game.missing else
+                           "This game runs in Flatpak, which the hub's settings don't reach." if game.runner == "sandbox" else
+                           "This game's launcher has its own graphics settings, so the hub leaves them alone." + (" Pick a mode under More ways to play." if game.actions else "")
+                           if game.runner == "own" else "Changes are saved right away and work when you start the game from here.")
         self.facts.setText(" · ".join(facts))
         self.old.setVisible(game.old_install is not None)
-        self.mine.show_profile(self.store.get(game.app_id), self.locks(game))
+        locks = self.locks(game)
+        self.mine.show_profile(self.store.get(game.app_id), locks)
+        self.mine.setVisible(not all(key in locks for key in self.mine.rows))      # no wall of switches that do nothing
         self.reset.setVisible(self.store.has(game.app_id))
         self.pages["Game"].verticalScrollBar().setValue(0)
         self.update_notices()
@@ -860,11 +924,36 @@ class Window(QMainWindow):
 
     def save_global(self) -> None:
         profile = self.every.profile() if self.now == "Graphics" else self.store.get("all games")
-        self.store.save_global(profile, {g.app_id: {"method": g.method, "dir": str(g.dir)} for g in self.games})
+        self.store.save_global(profile, {g.app_id: {"method": g.method, "dir": str(g.dir)} for g in self.steam_games})
         self.update_notices()
 
-    def play(self) -> None:
-        start("steam", f"steam://rungameid/{self.game.app_id}")
+    def play(self, command: list[str] | None = None) -> None:
+        game = self.game
+        if game.source == "Steam":
+            start("steam", f"steam://rungameid/{game.app_id}")
+            return
+        try:
+            elsewhere.start(game, library.fit(self.store.get(game.app_id), self.locks(game)), command)
+        except OSError as e:
+            self.warn("Could not start the game", e)
+            return
+        self.shelf.played(game.app_id)
+
+    def add_game(self) -> None:
+        file, _ = QFileDialog.getOpenFileName(self, "Add a game", str(Path.home()), "Games (*.exe *.sh *.desktop *.x86_64 *.AppImage);;All files (*)")
+        if file:
+            self.shelf.add(Path(file))
+            self.refresh()
+
+    def hide_game(self) -> None:
+        self.shelf.hide(self.game)
+        gone, self.game = self.game, None
+        self.go("Games")
+        self.show_games([g for g in self.games if g is not gone])
+
+    def show_hidden(self) -> None:
+        self.shelf.show_all()
+        self.refresh()
 
     def ask(self, title: str, text: str, yes: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Cancel, self)
@@ -920,7 +1009,7 @@ class Window(QMainWindow):
         if not self.steam:
             return
         try:
-            self.options = self.steam.options([g.app_id for g in self.games])
+            self.options = self.steam.options([g.app_id for g in self.steam_games])
         except (core.HubError, OSError):
             self.options = {}
         self.tools = self.steam.tools()
@@ -928,9 +1017,9 @@ class Window(QMainWindow):
 
     def waiting(self) -> tuple[dict, dict]:
         """What Steam still has to be told: launch options and Proton choices."""
-        options = {g.app_id: hook(self.options.get(g.app_id, "")) for g in self.games if not is_hooked(self.options.get(g.app_id, ""))}
+        options = {g.app_id: hook(self.options.get(g.app_id, "")) for g in self.steam_games if not is_hooked(self.options.get(g.app_id, ""))}
         tools = {}
-        for g in self.games:
+        for g in self.steam_games:
             p = library.fit(self.store.get(g.app_id), self.locks(g))
             wants = g.windows and any(getattr(p, k) for k in NEEDS_GE)
             if wants and self.ge and not (self.tools.get(g.app_id) or self.tools.get("0", "")).startswith("GE-Proton"):
@@ -938,11 +1027,13 @@ class Window(QMainWindow):
         return options, tools
 
     def update_notices(self) -> None:
-        if not self.steam or not self.games:
+        if not self.steam or not self.steam_games:
+            for notice in (self.notice, self.home_notice, self.game_notice):
+                notice.hide()
             return
         options, tools = self.waiting()
         n = len(options.keys() | tools.keys())
-        if len(options) == len(self.games):
+        if len(options) == len(self.steam_games):
             text = "One step left: Steam needs to know about the hub. You do this once, and Steam restarts."
         elif n:
             text = f"{n} game{'s' * (n != 1)} still need{'s' * (n == 1)} to be set up in Steam. Steam will restart."
