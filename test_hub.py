@@ -562,6 +562,7 @@ class WindowTest(Temp):
 
     def stress(self, script):
         with mock.patch.object(hub.native, "lab_command", return_value=["sh", "-c", script]):
+            self.w.stress_button.setEnabled(True)       # also when native/ is not built
             self.w.stress_button.click()
         for _ in range(100):
             self.qt.processEvents()
