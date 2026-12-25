@@ -44,14 +44,14 @@ def register() -> bool:
         return False
 
 
-def layer_env(frame_gen: bool, anti_lag: bool, boost: bool) -> dict[str, str]:
+def layer_env(frame_gen: bool, anti_lag: int, boost: bool) -> dict[str, str]:
     if not (frame_gen or anti_lag or boost) or not register():
         return {}
     out = {"FGH_LAYER": "1"}
     if frame_gen:
         out |= {"FGH_FRAME_GEN": "1", "DISABLE_LSFGVK": "1", "DISABLE_AFMF": "1"}      # two of these at once would fight
     if anti_lag:
-        out["FGH_ANTI_LAG"] = "1"
+        out["FGH_ANTI_LAG"] = str(anti_lag)
     if boost:
         out["FGH_BOOST"] = "1"
     return out

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QProcess, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
@@ -18,13 +19,15 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QG
 import gpu
 import hub_core as core
 import library
+import native
 from profiles import FPS_LIMITS, OVERLAYS, PRESETS, VSYNC, Profile, Store, describe, find_tool, how_it_runs
 from steam_config import Steam, SteamError, hook, install_shim, is_hooked, unhook
-from system import CpuMode, Recorder, Screen, shader_caches
+from system import CpuMode, NoiseFilter, Recorder, Screen, shader_caches
 from widgets import Card, Choice, Covers, Gauge, Graph, Hero, Row, Slide, Switch, Tile, label, style
 
 APP_DIR = Path(__file__).resolve().parent
-NEEDS_GE = ("fsr4", "frame_gen", "optiscaler", "anti_lag", "upscale", "sharpen")
+NEEDS_GE = ("fsr4", "ai_frames", "frame_gen", "optiscaler", "upscale", "sharpen")
+NEEDS_LAYER = ("any_frames", "anti_lag_max", "boost")
 TABS = {"Home": ["Home"], "Gaming": ["Games", "Graphics", "Display"], "Record & Stream": ["Record"], "Performance": ["Metrics", "Tuning"]}
 ICONS = {"Default": "check", "Boost": "bolt", "Quality": "picture", "Eco": "leaf", "Custom": "sliders"}
 
@@ -167,9 +170,13 @@ class Options(QWidget):
             self.rows[key] = Row(title, text, choice(items, self.edited))
 
         switch("fsr4", "FSR 4 Upscaling", "Upgrades the game's upscaler. Turn on FSR in the game too (DLSS or XeSS if it has no FSR).")
-        switch("frame_gen", "Frame Generation", "Extra frames through OptiScaler. Experimental: some games flicker or crash.")
+        switch("ai_frames", "AI Frame Generation", "Upgrades the game's own FSR frame generation to AMD's AI version. Turn on frame generation in the game too.")
+        switch("any_frames", "Fluid Motion Frames", "Extra frames in any game, drawn by this app. New and little tested. Adds a little delay, so start from 60 FPS or more.")
+        switch("frame_gen", "OptiScaler Frame Generation", "For games with an upscaler but no frame generation. Experimental: some games flicker or crash.")
         switch("upscale", "Super Resolution", "Pick a lower fullscreen resolution in the game. It is sharpened up to fill your screen.")
-        switch("anti_lag", "Anti-Lag", "Less delay between mouse and screen, in games with an Anti-Lag 2 option.")
+        switch("anti_lag", "Anti-Lag", "Less delay between mouse and screen, by keeping frames from queueing up.")
+        switch("anti_lag_max", "Anti-Lag Max", "No frame waits at all. The least delay, but can cost some FPS.")
+        switch("boost", "Radeon Boost", "More FPS while you turn fast, by drawing the scenery in less detail. Menus stay sharp.")
         pick("sharpen", "Image Sharpening", "Makes a soft picture crisper.", [("Disabled", 0), ("Light", 30), ("Medium", 60), ("Strong", 90)])
         pick("fps_limit", "Frame Rate Limit", "Like Chill: fewer frames, less heat and noise.", [("Disabled" if n == 0 else f"{n} FPS", n) for n in FPS_LIMITS])
         pick("vsync", "Wait for Vertical Refresh", "Enhanced avoids tearing with less delay than On.", [(n, n) for n in VSYNC])
@@ -369,7 +376,7 @@ class Window(QMainWindow):
         for n, b in self.sub_buttons.items():
             b.setVisible(n in TABS.get(tab, []))
         self.sub.setVisible(len(TABS.get(tab, [])) > 1)
-        {"Home": self.fill_home, "Games": self.fill_grid, "Graphics": self.show_global, "Display": self.read_screen, "Record": self.read_recorder,
+        {"Home": self.fill_home, "Games": self.fill_grid, "Graphics": self.show_global, "Display": self.read_screen, "Record": lambda: (self.read_recorder(), self.read_noise()),
          "Tuning": self.read_tuning, "Settings": self.update_notices}.get(name, lambda: None)()
         self.stack.setCurrentWidget(self.pages[name])
 
@@ -486,12 +493,11 @@ class Window(QMainWindow):
         self.every = Options()
         self.every.changed.connect(self.save_global)
         box.addWidget(self.every)
-        lsfg = shutil.which("lsfg-vk-ui")
         b = button("Open lsfg-vk", lambda: start("lsfg-vk-ui"))
-        b.setEnabled(bool(lsfg))
-        afmf = Row("Fluid Motion Frames", "Extra frames in any game. On Linux this is lsfg-vk, and it needs Lossless Scaling, a paid app on Steam.", b)
+        b.setEnabled(bool(shutil.which("lsfg-vk-ui")))
+        lsfg = Row("Lossless Scaling Frames", "Another way to get extra frames in any game: lsfg-vk. It needs Lossless Scaling, a paid app on Steam.", b)
         cache = Row("Shader Cache", "Clearing it can fix graphics glitches. Games stutter for a while until it is built again.", button("Clear", self.clear_shaders))
-        two_columns(box, [afmf, cache])
+        two_columns(box, [lsfg, cache])
         box.addStretch()
         return area
 
@@ -556,6 +562,12 @@ class Window(QMainWindow):
         foot.addWidget(self.rec_note, 1)
         foot.addWidget(self.rec_apply)
         box.addLayout(foot)
+        self.noise = NoiseFilter()
+        self.noise_mic, self.noise_switch = choice([], self.set_noise), Switch()
+        self.noise_switch.toggled.connect(self.set_noise)
+        self.noise_rows = [Row("Noise Suppression", "Removes fans, keys and hum from your voice. Then pick \"Noise Suppressed Mic\" in Discord or your game.", self.noise_switch),
+                           Row("Microphone", "The one to clean up.", self.noise_mic)]
+        two_columns(box, self.noise_rows)
         obs = shutil.which("obs")
         b = button("Open OBS", lambda: start("obs"))
         b.setEnabled(bool(obs))
@@ -658,8 +670,27 @@ class Window(QMainWindow):
             "your kernel has AMD's AOD driver, but this app does not change them yet." if gpu.aod_driver() else
             "not possible here yet. AMD's Linux driver for them, AOD, is not in your kernel. You can set them in the BIOS."), "small"))
 
+        stress = Card("Stress Test")
+        stress.add(label("Works the card hard and checks every result, which shows if your tuning is stable. Close games first. "
+                         f"It stops by itself at {self.HOT} °C or at the first wrong result.", "small"))
+        self.stress_time = choice([("1 minute", 60), ("10 minutes", 600), ("30 minutes", 1800)], lambda *_: None)
+        self.stress_button = button("Start", self.stress_test)
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.addWidget(self.stress_time, 1)
+        line.addWidget(self.stress_button)
+        stress.add(row)
+        self.stress_words = stress.add(label("" if native.lab_command(1) else "The test program is not built yet. Run make in the native folder."))
+        self.stress_button.setEnabled(bool(native.lab_command(1)))
+        self.stress = QProcess(self)
+        self.stress.readyReadStandardOutput.connect(self.stress_news)
+        self.stress.finished.connect(self.stress_over)
+        self.stress.errorOccurred.connect(self.stress_over)
+        self.stress_seen, self.stress_why = {}, ""
+
         left, right = QVBoxLayout(), QVBoxLayout()
-        for side, cards in ((left, (core_card, memory, cpu)), (right, (power, fan, sam))):
+        for side, cards in ((left, (core_card, memory, cpu)), (right, (power, fan, stress, sam))):
             side.setSpacing(10)
             for c in cards:
                 side.addWidget(c)
@@ -741,7 +772,8 @@ class Window(QMainWindow):
 
     def missing(self) -> dict[str, str]:
         """Settings whose program is not installed."""
-        return {key: f"Needs {name}, which is not installed." for key, tool, name in
+        layer = {} if native.ready() else dict.fromkeys(NEEDS_LAYER, "Not built yet. Run make in the native folder.")
+        return layer | {key: f"Needs {name}, which is not installed." for key, tool, name in
                 (("explain", "what-lagged", "What Lagged"), ("gamemode", "gamemoderun", "GameMode"), ("overlay", "mangohud", "MangoHud")) if not find_tool(tool, os.environ)}
 
     def locks(self, game: library.Game) -> dict[str, str]:
@@ -1042,6 +1074,37 @@ class Window(QMainWindow):
         self.rec_loading = False
         self.rec_edited()
 
+    def read_noise(self) -> None:
+        f, self.noise_loading = self.noise, True
+        try:
+            found = f.microphones()
+        except (RuntimeError, ValueError):
+            found = {}
+        chosen = f.microphone()
+        if chosen and chosen not in found:
+            found[chosen] = "Not plugged in now"
+        self.noise_mic.clear()
+        for name, shown in found.items():
+            self.noise_mic.addItem(shown, name)
+        self.noise_mic.setCurrentIndex(max(0, self.noise_mic.findData(chosen)))
+        why = "Needs RNNoise, which is not installed." if not f.plugin() else "" if found else "No microphone was found."
+        for row in self.noise_rows:
+            row.lock(why)
+        self.noise_switch.setChecked(f.running())
+        self.noise_loading = False
+
+    def set_noise(self, *_) -> None:
+        if getattr(self, "noise_loading", True):
+            return
+        try:
+            if self.noise_switch.isChecked():
+                self.noise.on(self.noise_mic.currentData())
+            elif self.noise.running():
+                self.noise.off()
+        except (RuntimeError, OSError) as e:
+            self.warn("Noise Suppression", e)
+        self.read_noise()
+
     def rec_changes(self) -> dict:
         now = self.recorder.settings()
         shown = {k: w.isChecked() if isinstance(w, Switch) else w.currentData() for k, w in self.rec.items()}
@@ -1070,6 +1133,50 @@ class Window(QMainWindow):
         self.read_recorder()
 
     # -------------------------------------------------------------- performance
+
+    HOT = 100       # °C, hottest spot of the chip
+
+    def stress_test(self) -> None:
+        if self.stress.state() != QProcess.ProcessState.NotRunning:
+            self.stress_stop("Stopped.")
+            return
+        self.stress_seen, self.stress_why = {}, ""
+        program, *rest = native.lab_command(self.stress_time.currentData())
+        self.stress_button.setText("Stop")
+        self.stress_words.setText("Starting…")
+        self.stress.start(program, rest)
+
+    def stress_stop(self, why: str) -> None:
+        self.stress_why = self.stress_why or why
+        self.stress.terminate()
+        QTimer.singleShot(3000, lambda: self.stress.kill() if self.stress.state() != QProcess.ProcessState.NotRunning else None)
+
+    def stress_news(self) -> None:
+        while self.stress.canReadLine():
+            try:
+                self.stress_seen = json.loads(bytes(self.stress.readLine()).decode())
+            except ValueError:
+                continue
+        s, hot = self.stress_seen, self.seen.get("hotspot") or 0
+        if s.get("wrong"):
+            self.stress_stop("Not stable.")
+        elif hot >= self.HOT:
+            self.stress_stop(f"Stopped: the card reached {hot:.0f} °C.")
+        elif s:
+            self.stress_words.setText(f"{s['seconds']} s, no wrong results. Hottest spot {hot:.0f} °C.")
+
+    def stress_over(self, *_) -> None:
+        if self.stress.state() != QProcess.ProcessState.NotRunning:
+            return
+        s = self.stress_seen
+        self.stress_button.setText("Start")
+        if s.get("wrong"):
+            text = f"Not stable: {s['wrong']:,} wrong results after {s['seconds']} s. Lower the clock speed, or move the voltage offset closer to 0."
+        elif s.get("finished") and not self.stress_why:
+            text = f"Passed: {s['seconds']} s without a wrong result. A longer test tells you more."
+        else:
+            text = self.stress_why or "The test broke off. If your tuning is strong, that can be the reason."
+        self.stress_words.setText(text)
 
     def read_sensors(self) -> None:
         now = {**self.card.read(), **self.cpu.read()}
@@ -1203,6 +1310,8 @@ class Window(QMainWindow):
             event.ignore()      # Steam is closed right now; finish and open it again
             return
         self.timer.stop()
+        self.stress.kill()
+        self.stress.waitForFinished(2000)
         self.scan.wait(5000)
         super().closeEvent(event)
 

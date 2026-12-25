@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import shutil
 
+import native
+
 HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "fsr-game-hub"
 FPS_LIMITS = (0, 30, 40, 48, 60, 72, 90, 120, 144, 165, 240)
@@ -20,9 +22,13 @@ OVERLAYS = {"Off": "", "FPS only": "fps_only", "Simple": "fps,frametime,gpu_stat
 @dataclass
 class Profile:
     fsr4: bool = False          # upgrade the game's upscaler to FSR 4
+    ai_frames: bool = False     # upgrade the game's own FSR frame generation to AMD's AI version
     frame_gen: bool = False     # extra frames, through OptiScaler
+    any_frames: bool = False    # extra frames in any game, drawn by the hub's own layer
     optiscaler: bool = False    # its own menu in the game, also when the game has FSR 3.1 itself
     anti_lag: bool = False
+    anti_lag_max: bool = False  # no frame may wait at all
+    boost: bool = False         # less detail in the scenery while the picture turns fast
     upscale: bool = False       # sharpen a lower fullscreen resolution up to the screen (like RSR)
     sharpen: int = 0            # 0 to 100
     fps_limit: int = 0
@@ -59,7 +65,7 @@ PRESETS = {
 
 def describe(profile: Profile) -> str:
     """What a preset really turns on, so it never promises something a game can't do."""
-    parts = [text for on, text in ((profile.fsr4, "FSR 4"), (profile.frame_gen, "extra frames"), (profile.anti_lag, "Anti-Lag"),
+    parts = [text for on, text in ((profile.fsr4, "FSR 4"), (profile.ai_frames, "AI extra frames"), (profile.frame_gen or profile.any_frames, "extra frames"), (profile.anti_lag, "Anti-Lag"),
                                    (profile.fps_limit, f"{profile.fps_limit} FPS limit"),
                                    (profile.gamemode and not profile.anti_lag, "game goes first")) if on]
     text = ", ".join(parts) or "the game as it is"
@@ -170,8 +176,9 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
     proton = any(Path(a).name == "proton" for a in argv)
     out: dict[str, str] = {}
     front: list[str] = []
+    inject = not cheat                  # never put foreign code into a game with anti-cheat
+    others = False                      # another kind of frame generation is on; two at once would fight
     if proton:
-        inject = not cheat              # never put foreign code into a game with anti-cheat
         opti = inject and method and (profile.optiscaler or profile.frame_gen or (profile.fsr4 and method == "optiscaler"))
         if profile.fsr4 and (method == "fsr" or opti):
             out["PROTON_FSR4_UPGRADE"] = "1"
@@ -179,9 +186,13 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
             out["PROTON_USE_OPTISCALER"] = "1"
             if profile.frame_gen:
                 out["PROTON_OPTISCALER_CONFIG"] = "FrameGen.Enabled=true;FrameGen.FGInput=upscaler;FrameGen.FGOutput=fsrfg"
+        if profile.ai_frames and method == "fsr":
+            # MLFG_UPGRADE too, because GE-Proton11-17 forgets to pass its own switch on
+            out |= {"PROTON_FSR4_UPGRADE": "1", "PROTON_MLFG_UPGRADE": "1", "MLFG_UPGRADE": "1"}
+        others = bool(profile.ai_frames and method == "fsr" or opti and profile.frame_gen)
         if profile.show_fsr and method:
             out["PROTON_FSR4_INDICATOR"] = "1"
-        if profile.anti_lag:
+        if profile.anti_lag:            # GE-Proton's own, for games with an Anti-Lag 2 option
             out["LOW_LATENCY_LAYER"] = "1"
         if profile.upscale:
             out["WINE_FULLSCREEN_FSR"] = "1"
@@ -194,6 +205,8 @@ def launch_plan(profile: Profile, method: str, argv: list[str], env: dict, cheat
             out["VKBASALT_CONFIG_FILE"] = str(conf)
         if profile.fps_limit:
             out["DXVK_FRAME_RATE"] = out["VKD3D_FRAME_RATE"] = str(profile.fps_limit)
+    if inject:
+        out |= native.layer_env(profile.any_frames and not others, 2 if profile.anti_lag_max else int(profile.anti_lag), profile.boost)
     if VSYNC[profile.vsync]:
         out["MESA_VK_WSI_PRESENT_MODE"] = VSYNC[profile.vsync]
         out["vblank_mode"] = "0" if profile.vsync == "Off" else "3"

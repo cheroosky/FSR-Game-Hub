@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import gpu
 import library
+import native
 import steam_config as sc
 import system
 from profiles import PRESETS, Profile, Store, anti_cheat, app_id_from, describe, launch_plan
@@ -53,6 +54,11 @@ class Temp(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.dir = Path(t.name)
+        (self.dir / "layer.so").touch()
+        for name, value in (("LAYER", self.dir / "layer.so"), ("layer_file", lambda: self.dir / "vulkan/layer.json")):
+            patch = mock.patch.object(native, name, value)      # never the real Vulkan folder
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def file(self, name, data=b"x"):
         p = self.dir / name
@@ -91,8 +97,28 @@ class Launching(Temp):
 
     def test_linux_games_only_get_what_works_there(self):
         env, front = self.plan(argv=["./game"], fsr4=True, anti_lag=True, upscale=True, sharpen=60, fps_limit=60, gamemode=True)
-        self.assertEqual(env, {"MANGOHUD_CONFIG": "no_display,fps_limit=60", "MANGOHUD": "1"})
+        self.assertEqual(env, {"MANGOHUD_CONFIG": "no_display,fps_limit=60", "MANGOHUD": "1", "FGH_LAYER": "1", "FGH_ANTI_LAG": "1"})
         self.assertEqual(front, ["/bin/mangohud", "/bin/gamemoderun"])
+
+    def test_our_own_layer(self):
+        env, _ = self.plan("", any_frames=True, anti_lag=True, anti_lag_max=True, boost=True)
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("FGH")},
+                         {"FGH_LAYER": "1", "FGH_FRAME_GEN": "1", "FGH_ANTI_LAG": "2", "FGH_BOOST": "1"})
+        self.assertEqual(json.loads(native.layer_file().read_text())["layer"]["library_path"], str(native.LAYER))
+        for argv in (PROTON, ["./game"]):
+            env, _ = self.plan(argv=argv, cheat="BattlEye", any_frames=True, anti_lag=True, anti_lag_max=True, boost=True)
+            self.assertFalse([k for k in env if k.startswith("FGH")])
+
+    def test_only_one_kind_of_extra_frames(self):
+        self.assertNotIn("FGH_FRAME_GEN", self.plan("optiscaler", frame_gen=True, any_frames=True)[0])
+        env, _ = self.plan("fsr", ai_frames=True, any_frames=True)
+        self.assertNotIn("FGH_FRAME_GEN", env)
+        self.assertEqual(env["MLFG_UPGRADE"], "1")
+        self.assertIn("FGH_FRAME_GEN", self.plan("", ai_frames=True, any_frames=True)[0])
+
+    def test_without_the_layer_nothing_changes(self):
+        native.LAYER.unlink()
+        self.assertEqual(self.plan("", any_frames=True, boost=True), ({}, []))
 
     def test_your_own_launch_settings_win(self):
         self.assertEqual(self.plan(env={"PROTON_FSR4_UPGRADE": "4.0.2"}, fsr4=True)[0], {})
@@ -217,7 +243,8 @@ class Library(Temp):
         g = self.look()
         self.assertEqual((g.cheat, g.method), ("Easy Anti-Cheat", ""))
         locks = library.locked(g)
-        self.assertIn("banned", locks["fsr4"])
+        for key in ("fsr4", "any_frames", "anti_lag_max", "boost"):
+            self.assertIn("banned", locks[key])
         self.assertEqual(library.fit(PRESETS["Boost"], locks), Profile(anti_lag=True, gamemode=True))
         self.assertEqual(anti_cheat(self.dir / "bin"), "")
 
@@ -382,6 +409,9 @@ class WindowTest(Temp):
         mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.dir)}).start()
         mock.patch.object(hub, "find_tool", return_value="/bin/x").start()
         self.start = mock.patch.object(hub, "start").start()
+        mock.patch.object(system.NoiseFilter, "microphones", return_value={"mic": "My Mic"}).start()
+        mock.patch.object(system.NoiseFilter, "plugin", return_value="/x/rnnoise.so").start()
+        mock.patch.object(system.NoiseFilter, "running", return_value=False).start()
         self.cpu = mock.patch.object(hub.CpuMode, "get", return_value="Balanced").start()
         self.w = hub.Window(Store(self.dir / "g.json"), self.steam, scan=False)
         self.addCleanup(lambda: (self.w.close(), self.w.deleteLater(), self.qt.sendPostedEvents(None, 52)))
@@ -399,6 +429,33 @@ class WindowTest(Temp):
         self.w.mine.rows["fps_limit"].control.setCurrentIndex(2)
         self.assertTrue(self.w.mine.tiles["Custom"].isChecked())
         self.assertEqual(self.w.waiting()[1], {"1": "GE-Proton11-17"})
+
+    def stress(self, script):
+        with mock.patch.object(hub.native, "lab_command", return_value=["sh", "-c", script]):
+            self.w.stress_button.click()
+        for _ in range(100):
+            self.qt.processEvents()
+            if self.w.stress_button.text() == "Start":
+                break
+            self.w.stress.waitForFinished(50)
+        return self.w.stress_words.text()
+
+    def test_stress_test_tells_what_happened(self):
+        line = '{"seconds": %d, "checked": 9, "wrong": %d%s}'
+        self.assertIn("Passed: 60 s", self.stress(f"echo '{line % (60, 0, ', "finished": true')}'"))
+        self.assertIn("Not stable: 3", self.stress(f"echo '{line % (2, 3, '')}'; exec sleep 20"))
+        self.assertIn("broke off", self.stress("exit 1"))
+        self.w.seen = {"hotspot": 104}
+        self.assertIn("104 °C", self.stress(f"echo '{line % (5, 0, '')}'; exec sleep 20"))
+
+    def test_noise_suppression(self):
+        self.w.go("Record")
+        with mock.patch.object(system, "run") as run:
+            self.w.noise_switch.click()
+        self.assertIn(mock.call("systemctl", "--user", "restart", system.NoiseFilter.UNIT), run.mock_calls)
+        self.assertEqual(self.w.noise.microphone(), "mic")
+        self.assertIn('plugin = "/x/rnnoise.so"', self.w.noise.config.read_text())
+        self.assertTrue(self.w.noise.unit.is_relative_to(self.dir))
 
     def test_looking_around_changes_nothing(self):
         self.w.open_game(self.a), self.w.open_game(self.b)

@@ -18,11 +18,25 @@ AMD's Windows app, rebuilt for Linux: the same layout, with your Steam games, on
 
 A setting a game can't use is locked, and it says why. The hub never says FSR 4 is running because of some files: turn on **FSR Label** and look for FSR's own label in the game.
 
+## Extra frames, Anti-Lag and Boost in any game
+
+These are the hub's own work, in [`native/`](native). A layer sits between a game and the screen. It works with 64-bit games that use Vulkan, which includes DirectX 9 to 12 games in Proton. It is new and has only been tried in a small test program so far, not in real games.
+
+- **Fluid Motion Frames** guesses the motion between two frames and draws the one in between.
+- **Anti-Lag** keeps frames from queueing up. **Max** lets none wait.
+- **Boost** draws scenery at half detail while the picture turns fast. It needs Vulkan 1.3.
+
+It is not better than DLSS or FSR's own frame generation. Those get exact motion from the game, so use **AI Frame Generation** when a game has FSR 3.1 frame generation.
+
+Build it with `make` in `native/` (needs a C compiler, glslang and the Vulkan headers and loader).
+
+## Noise Suppression
+
+Makes a second microphone called "Noise Suppressed Mic" with [RNNoise](https://github.com/werman/noise-suppression-for-voice). Your real microphone and your default one stay as they are. It needs `librnnoise_ladspa.so`, which the Nix package brings along. From a plain checkout on NixOS: `nix build nixpkgs#rnnoise-plugin.ladspa -o native/build/rnnoise`.
+
 ## What Windows has and this doesn't
 
-- Fluid Motion Frames in every game. On Linux that is lsfg-vk, which needs Lossless Scaling from Steam.
-- Anti-Lag in every game. Here it only works in games with an Anti-Lag 2 option.
-- Radeon Boost, Noise Suppression, the stress test, automatic overclocking, and streaming without OBS.
+- Automatic overclocking, and streaming without OBS.
 - Ryzen power limits (PPT, TDC, EDC). AMD's Linux driver for them is not in the kernel yet.
 
 ## How it works
@@ -31,7 +45,7 @@ You press **Set up Steam** once. Steam closes, the hub puts its small launcher i
 
 After that a game's settings are looked up each time it starts. If the hub is missing or broken, the game just starts as normal. Nothing is copied into your game folders. The first start with FSR 4 can take longer, because GE-Proton downloads AMD's files.
 
-**Anti-cheat:** OptiScaler and sharpening are locked for games where the hub finds anti-cheat. It can't know every kind, so be careful with online games.
+**Anti-cheat:** OptiScaler, sharpening and the hub's own layer are locked for games where the hub finds anti-cheat. It can't know every kind, so be careful with online games.
 
 ## What you need
 
