@@ -543,6 +543,8 @@ class WindowTest(Temp):
         mock.patch.object(system.NoiseFilter, "plugin", return_value="/x/rnnoise.so").start()
         mock.patch.object(system.NoiseFilter, "running", return_value=False).start()
         self.cpu = mock.patch.object(hub.CpuMode, "get", return_value="Balanced").start()
+        # nobody is there to close a message box, so a test would wait for it forever
+        mock.patch.object(hub.QMessageBox, "warning", side_effect=AssertionError("a message box opened")).start()
         self.w = hub.Window(Store(self.dir / "g.json"), self.steam, scan=False)
         self.addCleanup(lambda: (self.w.close(), self.w.deleteLater(), self.qt.sendPostedEvents(None, 52)))
         self.a = library.Game("1", "Alpha", self.dir, True, ["DLSS"])
@@ -581,7 +583,7 @@ class WindowTest(Temp):
 
     def test_noise_suppression(self):
         self.w.go("Record")
-        with mock.patch.object(system, "run") as run:
+        with mock.patch.object(system, "run") as run, mock.patch.object(system.shutil, "which", return_value="/x/pipewire"):
             self.w.noise_switch.click()
         self.assertIn(mock.call("systemctl", "--user", "restart", system.NoiseFilter.UNIT), run.mock_calls)
         self.assertEqual(self.w.noise.microphone(), "mic")
