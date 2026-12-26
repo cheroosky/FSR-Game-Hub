@@ -13,7 +13,11 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update -q && sudo apt-get install -yq glslang-tools libvulkan-dev libegl1 libxkbcommon0 libdbus-1-3
       - run: pip install pyside6
+      # The oldest headers that work, the ones in Ubuntu 24.04 are too old
+      - run: git clone -q --depth 1 -b v1.4.317 https://github.com/KhronosGroup/Vulkan-Headers "$RUNNER_TEMP/vulkan"
       - run: make -C native
+        env:
+          CFLAGS: -O2 -I${{ runner.temp }}/vulkan/include
       - run: python -m unittest -v
         env:
           QT_QPA_PLATFORM: offscreen

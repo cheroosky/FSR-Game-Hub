@@ -44,7 +44,7 @@ These are the hub's own work, in [`native/`](native). A layer sits between a gam
 
 It is not better than DLSS or FSR's own frame generation. Those get exact motion from the game, so use **AI Frame Generation** when a game has FSR 3.1 frame generation.
 
-Build it with `make` in `native/` (needs a C compiler, glslang and the Vulkan headers and loader).
+Build it with `make` in `native/` (needs a C compiler, glslang, the Vulkan loader and Vulkan headers 1.4.317 or newer, which are newer than the ones in Ubuntu 24.04).
 
 ## Noise Suppression
 
